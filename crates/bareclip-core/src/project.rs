@@ -5,6 +5,7 @@ use std::{
     fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -233,11 +234,21 @@ fn saved_rows(rows: &[Timeline]) -> Vec<Vec<SavedClip>> {
         .collect()
 }
 
+/// The end of a file's name while `write_atomic` is still writing it.
+pub const TEMPORARY_EXTENSION: &str = "tmp";
+
 /// Replaces a file in one step: the new contents go in a temporary file beside it, which is
 /// then swapped in. A crash at any moment leaves either the old file or the new one whole.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    // Each write has a temporary file of its own, so two windows or threads writing the same
+    // file at once never write into one temporary file together and mix up what is swapped in.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
+    temporary.push(format!(
+        ".{}-{}.{TEMPORARY_EXTENSION}",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
     let temporary = PathBuf::from(temporary);
     let written = fs::File::create(&temporary).and_then(|mut file| {
         file.write_all(contents)?;
@@ -614,17 +625,56 @@ mod tests {
         assert_eq!(fs::read_dir(&folder).expect("it can be listed").count(), 1);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn a_failed_write_leaves_the_old_file_alone() {
+    fn a_failed_write_leaves_the_old_file_alone_and_nothing_else_behind() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
         let folder = temporary_folder("atomic-fail");
         let path = folder.join("a.bareclip");
         write_atomic(&path, b"old").expect("it can be written");
-        // A folder where the temporary file has to go makes the write fail.
-        fs::create_dir(folder.join("a.bareclip.tmp")).expect("the folder can be created");
+        // Held open by something that won't let it be replaced, the old file can't be swapped out.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .expect("it can be held");
 
         assert!(write_atomic(&path, b"new").is_err());
 
+        drop(held);
         assert_eq!(fs::read(&path).expect("it can be read"), b"old");
+        assert_eq!(fs::read_dir(&folder).expect("it can be listed").count(), 1);
+    }
+
+    #[test]
+    fn writes_at_the_same_moment_each_leave_a_whole_file() {
+        let folder = temporary_folder("atomic-together");
+        let path = folder.join("settings.json");
+        let length = 256 * 1024;
+        let writers: Vec<_> = (0..8u8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        // Windows can turn a swap away while another is under way, which a
+                        // caller reports, but what is left must still be one write, whole.
+                        let _ = write_atomic(&path, &vec![b'a' + writer; length]);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("the writer finishes");
+        }
+
+        let kept = fs::read(&path).expect("it can be read");
+        assert_eq!(kept.len(), length);
+        assert!(
+            kept.iter().all(|byte| *byte == kept[0]),
+            "one write, not a mix"
+        );
+        assert_eq!(fs::read_dir(&folder).expect("it can be listed").count(), 1);
     }
 
     #[test]

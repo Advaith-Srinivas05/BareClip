@@ -43,6 +43,21 @@ fn a_rename_keeps_the_extension_and_refuses_a_name_already_used() {
 }
 
 #[test]
+fn the_case_of_an_accented_letter_alone_can_change() {
+    let folder = folder("rename-accented");
+    let clip = file_in(&folder, "\u{c4}rger.mp4", b"a");
+
+    let cased = rename(&clip, "\u{e4}rger").unwrap();
+    let names: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cased.file_name().unwrap(), "\u{e4}rger.mp4");
+    assert_eq!(names, ["\u{e4}rger.mp4"], "the one file has its new name");
+    assert_eq!(std::fs::read(&cased).unwrap(), b"a");
+}
+
+#[test]
 fn names_windows_wont_take_say_why_and_change_nothing() {
     let folder = folder("bad-names");
     let clip = file_in(&folder, "clip.mp4", b"a");

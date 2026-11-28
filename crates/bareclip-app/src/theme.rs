@@ -7,8 +7,6 @@ use crate::{
     icons::{self, Icon},
 };
 
-// The timeline will use the clip, playhead and status colours.
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct Palette {
     pub bg_app: Color32,
     pub surface: Color32,
@@ -26,14 +24,12 @@ pub struct Palette {
     pub playhead_outline: Color32,
     pub stage: Color32,
     pub clip_video: Color32,
+    /// Every clip's name, tags and sound shape, which sit on a dark backing on any kind of clip.
     pub clip_video_text: Color32,
     pub clip_audio: Color32,
-    pub clip_audio_text: Color32,
     pub clip_overlay: Color32,
-    pub clip_overlay_text: Color32,
     /// Things from the content library.
     pub clip_shape: Color32,
-    pub clip_shape_text: Color32,
     pub danger: Color32,
     pub success: Color32,
 }
@@ -61,11 +57,8 @@ pub const DARK: Palette = Palette {
     clip_video: hex(0x806448),
     clip_video_text: hex(0xFFFFFF),
     clip_audio: hex(0x68635E),
-    clip_audio_text: hex(0xFFFFFF),
     clip_overlay: hex(0xC9A06A),
-    clip_overlay_text: hex(0x111111),
     clip_shape: hex(0x7FA39A),
-    clip_shape_text: hex(0x111111),
     danger: hex(0xE8836F),
     success: hex(0x9CBF7F),
 };
@@ -89,11 +82,8 @@ pub const LIGHT: Palette = Palette {
     clip_video: hex(0x806448),
     clip_video_text: hex(0xFFFFFF),
     clip_audio: hex(0x403E3E),
-    clip_audio_text: hex(0xFFFFFF),
     clip_overlay: hex(0xA07F55),
-    clip_overlay_text: hex(0x111111),
     clip_shape: hex(0x5E8A80),
-    clip_shape_text: hex(0x111111),
     danger: hex(0xA93B2A),
     success: hex(0x47702F),
 };
@@ -251,11 +241,8 @@ pub mod tests {
             ("clip_video", palette.clip_video),
             ("clip_video_text", palette.clip_video_text),
             ("clip_audio", palette.clip_audio),
-            ("clip_audio_text", palette.clip_audio_text),
             ("clip_overlay", palette.clip_overlay),
-            ("clip_overlay_text", palette.clip_overlay_text),
             ("clip_shape", palette.clip_shape),
-            ("clip_shape_text", palette.clip_shape_text),
             ("danger", palette.danger),
             ("success", palette.success),
         ]
@@ -320,11 +307,26 @@ pub mod tests {
         }
     }
 
+    /// Colours the brand's own pictures use and the app doesn't, since every clip's name in the
+    /// app sits on a dark backing in `clip_video_text`.
+    const BRAND_ONLY: [&str; 3] = ["clip_audio_text", "clip_overlay_text", "clip_shape_text"];
+
     #[test]
-    fn every_token_exists_in_the_palette() {
+    fn every_token_exists_in_the_palette_or_is_the_brands_own() {
         for (name, palette) in themes() {
-            let tokens = token_section(name).matches("\": \"#").count();
-            assert_eq!(tokens, roles(&palette).len(), "{name} role count differs");
+            let section = token_section(name);
+            for token in BRAND_ONLY {
+                assert!(
+                    section.contains(&format!("\"{token}\"")),
+                    "{name} {token} is gone"
+                );
+            }
+            let tokens = section.matches("\": \"#").count();
+            assert_eq!(
+                tokens,
+                roles(&palette).len() + BRAND_ONLY.len(),
+                "{name} role count differs"
+            );
         }
     }
 
@@ -363,9 +365,6 @@ pub mod tests {
                 ("button hover", p.accent_text, p.accent_hover),
                 ("selection", p.selection_text, p.selection),
                 ("video clip", p.clip_video_text, p.clip_video),
-                ("audio clip", p.clip_audio_text, p.clip_audio),
-                ("overlay clip", p.clip_overlay_text, p.clip_overlay),
-                ("library clip", p.clip_shape_text, p.clip_shape),
                 ("danger on panel", p.danger, p.surface),
                 ("danger on raised", p.danger, p.raised),
                 ("success on panel", p.success, p.surface),

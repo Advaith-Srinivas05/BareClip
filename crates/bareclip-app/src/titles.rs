@@ -481,6 +481,7 @@ impl Editor {
                 },
                 audio: Vec::new(),
             },
+            saved_path: PathBuf::new(),
             file_name: String::new(),
             name: Self::title_label(title),
             created: None,

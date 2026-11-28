@@ -210,10 +210,6 @@ impl LiveRecording {
     pub(super) fn lands_at(&self) -> Ticks {
         self.lands_at
     }
-
-    pub(super) fn seconds(&self) -> f64 {
-        self.recording.seconds()
-    }
 }
 
 /// The recording bar, while it's open.

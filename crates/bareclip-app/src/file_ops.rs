@@ -100,10 +100,11 @@ pub fn rename(path: &Path, new_stem: &str) -> Result<PathBuf, String> {
     if target == path {
         return Ok(target);
     }
-    // Only the case differs, which Windows sees as the same file, so it is renamed in place.
-    let same_file = target
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&path.to_string_lossy());
+    // Only the case differs, which Windows sees as the same file, so it is renamed in place. Any
+    // letter counts, not only A to Z. Should Windows still see two files, the move below refuses
+    // to replace the other one.
+    let same_file =
+        target.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase();
     if !same_file && target.exists() {
         return Err(format!("There's already a file called {name} here."));
     }

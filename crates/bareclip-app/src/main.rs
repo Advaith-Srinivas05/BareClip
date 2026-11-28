@@ -58,6 +58,9 @@ fn main() -> eframe::Result {
         }
     }
     let inbox = handoff::Inbox::listen(prefix, claimed);
+    if let Some(folder) = storage::app_folder() {
+        storage::remove_left_behind_writes(&folder);
+    }
 
     let wanted = wanted_gpu();
     bareclip_render::choose_gpu(wanted);

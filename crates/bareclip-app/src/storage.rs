@@ -5,13 +5,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub use crate::hotkeys::Shortcut;
 pub use crate::window_place::WindowPlace;
 use bareclip_core::{
-    project::{ProjectFile, write_atomic},
+    project::{ProjectFile, TEMPORARY_EXTENSION, write_atomic},
     splice::CutMode,
 };
 use bareclip_render::GpuId;
@@ -588,6 +588,41 @@ pub fn orphaned_recoveries(app_folder: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
+/// How long a half-written file must have been left before it counts as left behind by a run
+/// that stopped mid-save, so one that another open window is writing now is never removed.
+const LEFT_BEHIND_AFTER: Duration = Duration::from_secs(60);
+
+/// Removes half-written files that runs stopped mid-save left in the app's folders.
+pub fn remove_left_behind_writes(app_folder: &Path) {
+    let now = SystemTime::now();
+    let folders = [
+        app_folder.to_owned(),
+        app_folder.join(RECOVERY_FOLDER),
+        app_folder.join(RECORDING_FOLDER),
+    ];
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let half_written = path
+                .extension()
+                .is_some_and(|extension| extension == TEMPORARY_EXTENSION);
+            let old_enough = entry.metadata().is_ok_and(|metadata| {
+                metadata.is_file()
+                    && metadata.modified().is_ok_and(|at| {
+                        now.duration_since(at)
+                            .is_ok_and(|since| since >= LEFT_BEHIND_AFTER)
+                    })
+            });
+            if half_written && old_enough {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// Removes a recovery copy that has been dealt with.
 pub fn discard_recovery(path: &Path) {
     let _ = fs::remove_file(path);
@@ -685,7 +720,7 @@ mod tests {
     use super::*;
     use std::{
         process::{Command, Stdio},
-        time::{Duration, Instant},
+        time::Instant,
     };
 
     fn temporary_folder(name: &str) -> PathBuf {
@@ -695,6 +730,57 @@ mod tests {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).expect("the folder can be created");
         folder
+    }
+
+    /// A file last changed `age` ago.
+    fn written_ago(path: &Path, age: Duration) -> PathBuf {
+        fs::write(path, "half").expect("it can be written");
+        File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(SystemTime::now() - age))
+            .expect("its date can be set");
+        path.to_owned()
+    }
+
+    #[test]
+    fn half_written_files_left_by_a_stopped_run_are_removed_and_nothing_else() {
+        let folder = temporary_folder("left-behind");
+        let recovery = folder.join(RECOVERY_FOLDER);
+        let recording = folder.join(RECORDING_FOLDER);
+        fs::create_dir_all(&recovery).expect("the folder can be created");
+        fs::create_dir_all(&recording).expect("the folder can be created");
+        let hour = Duration::from_secs(3600);
+        let left = [
+            written_ago(&folder.join("settings.json.tmp"), hour),
+            written_ago(&folder.join("settings.json.4312-7.tmp"), hour),
+            written_ago(&recovery.join("1-2.recovery.4312-8.tmp"), hour),
+            written_ago(&recording.join("1-2.recording.4312-9.tmp"), hour),
+        ];
+        let kept = [
+            written_ago(&folder.join("settings.json.4312-10.tmp"), Duration::ZERO),
+            written_ago(&folder.join(SETTINGS_FILE), hour),
+            written_ago(&recovery.join("1-2.recovery"), hour),
+        ];
+        fs::create_dir(folder.join("a folder.tmp")).expect("the folder can be created");
+
+        remove_left_behind_writes(&folder);
+
+        for path in left {
+            assert!(!path.exists(), "{} is removed", path.display());
+        }
+        for path in kept {
+            assert!(path.exists(), "{} is kept", path.display());
+        }
+        assert!(
+            folder.join("a folder.tmp").is_dir(),
+            "only files are removed"
+        );
+    }
+
+    #[test]
+    fn nothing_to_tidy_is_fine() {
+        remove_left_behind_writes(&std::env::temp_dir().join("bareclip-storage-tests-none"));
     }
 
     fn record(name: &str) -> RecoveryRecord {
@@ -1074,10 +1160,8 @@ mod tests {
     fn a_failed_write_is_reported() {
         let folder = temporary_folder("fails");
         let mut recovery = Recovery::start(&folder).expect("it can start");
-        // A folder where the temporary file has to go makes the write fail.
-        let mut temporary = recovery.path.clone().into_os_string();
-        temporary.push(".tmp");
-        fs::create_dir(temporary).expect("the folder can be created");
+        // A folder where the copy has to go makes the write fail.
+        fs::create_dir(&recovery.path).expect("the folder can be created");
 
         recovery.write(&record("x"));
         recovery.wait();

@@ -589,6 +589,9 @@ struct MediaEntry {
     /// What a title's picture was last drawn from, for what canvas, and the scale that shows it.
     title_drawn: Option<(Title, (u32, u32), i32)>,
     info: MediaInfo,
+    /// The file's full path, as a project saves it. It is worked out once, when the file is
+    /// added, because the project is compared with what its file holds on every frame.
+    saved_path: PathBuf,
     /// What it is called on screen: a name given in this project, or else `file_name`.
     name: String,
     file_name: String,
@@ -630,11 +633,13 @@ struct Snapshot {
     library: Vec<Art>,
 }
 
-/// A trim in progress: where the clip's edge and the pointer were when the drag started.
+/// A trim in progress: where the clip's edge, the pointer and the playhead were when the drag
+/// started.
 #[derive(Clone, Copy, Debug)]
 struct TrimOrigin {
     source: Ticks,
     pointer: Ticks,
+    playhead: Ticks,
 }
 
 struct ExportTask {
@@ -741,6 +746,9 @@ pub struct Editor {
     last_autosave_at: Instant,
     /// When the project first differed from what its file holds.
     unsaved_since: Option<Instant>,
+    /// Whether the project differed from its file when this frame began, worked out once a frame
+    /// for both Auto Save and the name's unsaved mark.
+    unsaved_this_frame: bool,
     /// Auto Save's write to the project's file, while it is under way.
     auto_save_write: Option<AutoSaveWrite>,
     /// What Auto Save last failed to write, so it only tries again once something changes.
@@ -1011,6 +1019,7 @@ impl Editor {
             last_autosaved: None,
             last_autosave_at: Instant::now(),
             unsaved_since: None,
+            unsaved_this_frame: false,
             auto_save_write: None,
             auto_save_failed: None,
             auto_save_held: false,
@@ -1128,11 +1137,7 @@ impl Editor {
     fn current_file(&self) -> ProjectFile {
         let media = self
             .visible_media()
-            .map(|entry| {
-                let path = &entry.info.path;
-                let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-                (entry.id, absolute)
-            })
+            .map(|entry| (entry.id, entry.saved_path.clone()))
             .collect();
         let mut file = ProjectFile::capture(&self.project_name, media, &self.project.tracks);
         file.canvas = self.project.canvas;
@@ -1483,11 +1488,12 @@ impl Editor {
     /// mistake can be undone before it gets there.
     fn autosave(&mut self, ctx: &egui::Context) {
         self.collect_auto_save(ctx);
+        let file = self.current_file();
+        let unsaved = file != self.baseline;
+        self.unsaved_this_frame = unsaved;
         if self.recovery.is_none() && !self.settings.auto_save {
             return;
         }
-        let file = self.current_file();
-        let unsaved = file != self.baseline;
         if unsaved {
             self.auto_save_to_file(ctx, &file);
         } else {
@@ -1630,6 +1636,13 @@ impl Editor {
 
     fn position(&self) -> Ticks {
         self.preview.position(self.project.tracks.played_videos())
+    }
+
+    /// Where the playhead is drawn. It stays put during a trim, while the picture shows the edge
+    /// being dragged, and the picture goes back to it after.
+    fn playhead(&self) -> Ticks {
+        self.trim_origin
+            .map_or_else(|| self.position(), |origin| origin.playhead)
     }
 
     fn entry(&self, id: MediaId) -> Option<&MediaEntry> {
@@ -1852,7 +1865,6 @@ impl Editor {
                 None => self.push_clip(id, whole),
             });
             self.settle_canvas();
-            self.settle_canvas();
         }
         self.after_clip_added();
     }
@@ -1910,8 +1922,10 @@ impl Editor {
             .then(|| start_strip_reader(ctx, &info, true, read_sound));
         let id = MediaId(self.next_media);
         self.next_media += 1;
+        let saved_path = std::path::absolute(&info.path).unwrap_or_else(|_| info.path.clone());
         Ok(MediaEntry {
             id,
+            saved_path,
             info,
             file_name: name.clone(),
             name,
@@ -1981,7 +1995,6 @@ impl Editor {
         self.record();
         for (id, range) in ranges {
             self.selected = Some(self.push_clip(id, range));
-            self.settle_canvas();
             self.settle_canvas();
         }
         self.after_clip_added();
@@ -3691,8 +3704,8 @@ impl Editor {
                 self.renaming = Some(typed);
             }
         } else {
-            let unsaved = self.has_unsaved_changes();
-            let label = text::project_title(&self.project_name, unsaved);
+            // Nothing changes the project between Auto Save's look at it and this.
+            let label = text::project_title(&self.project_name, self.unsaved_this_frame);
             let name = NameBar::new(palette, &label, width);
             if ui
                 .add(name)
@@ -4855,7 +4868,7 @@ impl Editor {
                     self.time_readout(ui, palette);
                     ui.add_space(8.0);
                     let room = ui.available_width() - WINDOW_BUTTON_SIZE - CONTROL_SPACING - 8.0;
-                    let position = self.position();
+                    let position = self.playhead();
                     let total = self.project.tracks.duration();
                     if let Some(time) = timeline::seek_bar(
                         ui,
@@ -4961,7 +4974,7 @@ impl Editor {
                 full
             }
         };
-        ui.label(RichText::new(shown(self.position())).font(fonts::strong(15.0)));
+        ui.label(RichText::new(shown(self.playhead())).font(fonts::strong(15.0)));
         ui.colored_label(
             palette.text_muted,
             format!("/ {}", shown(self.project.tracks.duration())),
@@ -5058,7 +5071,7 @@ impl Editor {
             canvas: self.project.canvas.size(),
             clips: &clips,
             faces: &faces,
-            position: self.position(),
+            position: self.playhead(),
             selected: self.selected,
             also_selected: &self.also_selected,
             selected_gap: self.selected_gap,
@@ -5175,13 +5188,20 @@ impl Editor {
                 ClipEdge::Start => clip.source.start,
                 ClipEdge::End => clip.source.end,
             };
-            self.trim_origin = Some(TrimOrigin { source, pointer });
+            self.trim_origin = Some(TrimOrigin {
+                source,
+                pointer,
+                playhead: self.position(),
+            });
         }
         if let (Some((id, edge, pointer)), Some(origin)) = (events.trim_to, self.trim_origin) {
             self.trim_clip(id, edge, origin, pointer, events.trim_snap);
         }
-        if events.trim_finished {
-            self.trim_origin = None;
+        // The picture showed the edge while it was dragged, and goes back to the playhead after.
+        if events.trim_finished
+            && let Some(origin) = self.trim_origin.take()
+        {
+            self.seek(origin.playhead);
         }
         if events.collapse {
             self.timeline_open = false;
@@ -5283,8 +5303,9 @@ impl Editor {
                 (edge_at.0 - moment.0).abs() <= SNAPPED_CLOSE_ENOUGH
             })
         });
-        // The playhead follows the edge, so the picture shows what is being cut to. Only when it
-        // moves, because seeking again would stop the exact frame from ever being reached.
+        // While dragging, the picture follows the edge, so it shows what is being cut to, and the
+        // playhead stays drawn where it was. Only when it moves, because seeking again would stop
+        // the exact frame from ever being reached.
         if let Some(edge_frame) = self.edge_frame(id, edge)
             && edge_frame != self.position()
         {
@@ -13241,7 +13262,7 @@ mod tests {
     }
 
     #[test]
-    fn trimming_the_start_shows_the_first_frame_kept_while_dragging_and_after() {
+    fn trimming_the_start_shows_the_first_frame_kept_then_returns_to_the_playhead() {
         let ctx = context();
         let (mut editor, y, start_x, _) = trim_setup(&ctx, 1.0);
         let scale = editor.timeline_state.scale;
@@ -13252,14 +13273,16 @@ mod tests {
         assert!(clip.start > Ticks::from_seconds(1.5));
         assert_eq!(editor.position(), clip.start);
         assert!(!editor.preview.in_gap(editor.project.tracks.played()));
+        assert_eq!(editor.playhead(), Ticks::from_seconds(1.0));
 
         end_drag(&ctx, &mut editor, to);
-        let clip = editor.project.tracks.played().clips()[0];
-        assert_eq!(editor.position(), clip.start);
+        assert_eq!(editor.position(), Ticks::from_seconds(1.0));
+        // What was under it is trimmed away, so it is in the dead space now.
+        assert!(editor.preview.in_gap(editor.project.tracks.played()));
     }
 
     #[test]
-    fn trimming_the_end_shows_the_last_frame_kept_while_dragging_and_after() {
+    fn trimming_the_end_shows_the_last_frame_kept_then_returns_to_the_playhead() {
         let ctx = context();
         let (mut editor, y, _, end_x) = trim_setup(&ctx, 1.0);
         let scale = editor.timeline_state.scale;
@@ -13268,15 +13291,15 @@ mod tests {
         begin_drag(&ctx, &mut editor, pos2(end_x, y), to);
         let short = short_of_the_end(&editor);
         assert!(short > Ticks(0) && short <= one_frame_at(30.0), "{short:?}");
+        assert_eq!(editor.playhead(), Ticks::from_seconds(1.0));
 
         end_drag(&ctx, &mut editor, to);
-        let short = short_of_the_end(&editor);
-        assert!(short > Ticks(0) && short <= one_frame_at(30.0), "{short:?}");
+        assert_eq!(editor.position(), Ticks::from_seconds(1.0));
         assert!(!editor.preview.in_gap(editor.project.tracks.played()));
     }
 
     #[test]
-    fn the_playhead_follows_an_end_dragged_in_and_back_out() {
+    fn the_picture_follows_an_end_dragged_in_and_back_out_then_returns_to_the_playhead() {
         let ctx = context();
         let (mut editor, y, _, end_x) = trim_setup(&ctx, 1.0);
         let scale = editor.timeline_state.scale;
@@ -13289,11 +13312,25 @@ mod tests {
         for _ in 0..3 {
             run_frame(&ctx, &mut editor, moved(back));
         }
-        end_drag(&ctx, &mut editor, back);
-
         assert!(editor.position() > Ticks::from_seconds(3.5));
         let short = short_of_the_end(&editor);
         assert!(short > Ticks(0) && short <= one_frame_at(30.0), "{short:?}");
+        assert_eq!(editor.playhead(), Ticks::from_seconds(1.0));
+
+        end_drag(&ctx, &mut editor, back);
+        assert_eq!(editor.position(), Ticks::from_seconds(1.0));
+    }
+
+    #[test]
+    fn trimming_the_project_shorter_than_the_playhead_stops_it_at_the_new_end() {
+        let ctx = context();
+        let (mut editor, y, _, end_x) = trim_setup(&ctx, 3.0);
+        let scale = editor.timeline_state.scale;
+
+        let to = pos2(scale.x_of(Ticks::from_seconds(2.0)), y);
+        pointer_drag(&ctx, &mut editor, pos2(end_x, y), to);
+
+        assert_eq!(editor.position(), editor.project.tracks.duration());
     }
 
     #[test]
@@ -13311,10 +13348,32 @@ mod tests {
         let end_x = scale.x_of(editor.project.tracks.duration()) - 4.0;
 
         let to = pos2(scale.x_of(Ticks::from_seconds(1.5)), y);
-        pointer_drag(&ctx, &mut editor, pos2(end_x, y), to);
+        begin_drag(&ctx, &mut editor, pos2(end_x, y), to);
 
         let short = short_of_the_end(&editor);
         assert!(short > Ticks(0) && short <= one_frame_at(60.0), "{short:?}");
+        assert_eq!(editor.playhead(), Ticks(0));
+        end_drag(&ctx, &mut editor, to);
+        assert_eq!(editor.position(), Ticks(0));
+    }
+
+    #[test]
+    fn the_time_shown_stays_at_the_playhead_while_the_picture_shows_the_trim() {
+        let ctx = context();
+        let (mut editor, y, start_x, _) = trim_setup(&ctx, 1.0);
+        let scale = editor.timeline_state.scale;
+        let playhead_time = format_timecode(Ticks::from_seconds(1.0));
+
+        let to = pos2(scale.x_of(Ticks::from_seconds(2.0)) + 4.0, y);
+        begin_drag(&ctx, &mut editor, pos2(start_x, y), to);
+        let output = run_frame(&ctx, &mut editor, moved(to));
+
+        assert!(editor.position() > Ticks::from_seconds(1.5));
+        assert!(
+            text_rect(&output, &playhead_time).is_some(),
+            "{playhead_time}"
+        );
+        end_drag(&ctx, &mut editor, to);
     }
 
     #[test]
@@ -13539,6 +13598,46 @@ mod tests {
         editor.save_to(&project_folder("marker").join("a.bareclip"));
         assert!(is_named(&ctx, &mut editor, "Edit"));
         assert!(!is_named(&ctx, &mut editor, "Edit *"));
+    }
+
+    #[test]
+    fn the_unsaved_mark_follows_changes_with_neither_auto_save_nor_a_recovery_copy() {
+        let ctx = context();
+        let mut editor = with_videos(&ctx, &[test_clip()]);
+        editor.recovery = None;
+        editor.settings.auto_save = false;
+        editor.project_name = "Edit".to_owned();
+        assert!(is_named(&ctx, &mut editor, "Edit *"));
+
+        editor.save_to(&project_folder("marker-alone").join("a.bareclip"));
+        assert!(is_named(&ctx, &mut editor, "Edit"));
+
+        let id = editor.media[0].id;
+        editor.add_to_timeline(id);
+        assert!(
+            is_named(&ctx, &mut editor, "Edit *"),
+            "a change after saving brings it back"
+        );
+    }
+
+    #[test]
+    fn a_file_added_by_a_roundabout_path_is_saved_by_its_plain_full_path() {
+        let ctx = context();
+        let clip = test_clip();
+        let roundabout = clip
+            .parent()
+            .expect("the clip is in a folder")
+            .join(".")
+            .join(clip.file_name().expect("the clip has a name"));
+        let mut editor = Editor::new(&ctx, false);
+        editor.import(&ctx, std::slice::from_ref(&roundabout));
+        settle(&ctx, &mut editor);
+
+        assert_eq!(
+            editor.media[0].info.path, roundabout,
+            "kept as it was given"
+        );
+        assert_eq!(editor.current_file().media[0].path, clip);
     }
 
     fn type_text(ctx: &egui::Context, editor: &mut Editor, text: &str) {
@@ -14538,9 +14637,16 @@ mod tests {
         let ctx = context();
         let (mut editor, path) = with_a_change_since_saving(&ctx, "auto-save-fails");
         editor.settings.auto_save = true;
-        // A folder where the temporary file has to go makes the write fail.
-        let blocker = path.with_file_name("a.bareclip.tmp");
-        std::fs::create_dir(&blocker).expect("the folder can be created");
+        // Held open by something that won't let it be replaced, the file can't be saved over.
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)
+                .expect("it can be held")
+        };
 
         auto_save_now(&ctx, &mut editor);
         assert!(editor.has_unsaved_changes());
@@ -14549,7 +14655,7 @@ mod tests {
         auto_save_now(&ctx, &mut editor);
         assert!(editor.notice.is_none(), "the same work isn't tried again");
 
-        std::fs::remove_dir(&blocker).expect("the folder can be removed");
+        drop(held);
         let id = editor.media[0].id;
         editor.add_to_timeline(id);
         auto_save_now(&ctx, &mut editor);
@@ -20880,22 +20986,21 @@ mod tests {
             lands >= Ticks::from_seconds(0.5) && lands < editor.position(),
             "{lands:?}"
         );
-        // The video under the playhead has moved on as long as the recording has run.
-        let recorded = match editor.record_bar.as_ref().map(|bar| &bar.stage) {
-            Some(recording::BarStage::Recording(live)) => live.seconds(),
-            _ => 0.0,
-        };
-        let moved = (editor.position().0 - lands.0) as f64 / Ticks::from_seconds(1.0).0 as f64;
-        assert!(
-            (moved - recorded).abs() < 0.15,
-            "{moved} against {recorded}"
-        );
 
         click_named(&ctx, &mut editor, "Stop");
         run_frame(&ctx, &mut editor, vec![]);
         assert!(!editor.preview.is_playing(), "stopping stops the video too");
         let id = editor.selected.expect("the recording is selected");
-        assert_eq!(editor.project.tracks.clip(id).expect("placed").start, lands);
+        let clip = editor.project.tracks.clip(id).expect("placed");
+        assert_eq!(clip.start, lands);
+        // The voice ends where the video stopped, so every word sits over what it was said to.
+        // This is checked once the file is finished, because while recording, what has been
+        // written can trail what has been heard on a busy computer.
+        let off = Ticks(clip.end().0 - editor.position().0).as_seconds();
+        assert!(
+            off.abs() < 0.15,
+            "it ends {off} s from where the video stopped"
+        );
     }
 
     #[test]
@@ -22451,7 +22556,7 @@ mod tests {
         click_named(&ctx, &mut editor, "Camera: Desk camera");
         run_frame(&ctx, &mut editor, vec![]);
         click_named(&ctx, &mut editor, "Phone camera");
-        run_for(&ctx, &mut editor, 0.2);
+        wait_for_the_camera(&ctx, &mut editor);
         assert_eq!(editor.settings.camera.as_deref(), Some("Phone camera"));
         click_named(&ctx, &mut editor, "Size: 640 x 360, 30 fps");
         run_frame(&ctx, &mut editor, vec![]);
@@ -22497,7 +22602,7 @@ mod tests {
         click_named(&ctx, &mut editor, "Camera: Phone camera");
         run_frame(&ctx, &mut editor, vec![]);
         click_named(&ctx, &mut editor, "Desk camera");
-        run_for(&ctx, &mut editor, 0.2);
+        wait_for_the_camera(&ctx, &mut editor);
         assert_eq!(editor.settings.camera_mode, None);
         assert!(is_named(&ctx, &mut editor, "Size: 640 x 360, 30 fps"));
     }

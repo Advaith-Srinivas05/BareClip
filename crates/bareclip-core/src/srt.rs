@@ -33,8 +33,25 @@ pub fn decode_subtitles(bytes: &[u8]) -> String {
         ),
         _ => match std::str::from_utf8(bytes) {
             Ok(text) => text.to_owned(),
-            Err(_) => bytes.iter().map(|byte| char::from(*byte)).collect(),
+            Err(_) => bytes.iter().map(|byte| western_character(*byte)).collect(),
         },
+    }
+}
+
+/// What Windows-1252 puts at 0x80 to 0x9F, such as curly quotes, dashes and the euro sign. The
+/// five places it leaves empty keep their byte's own value, as do all the other bytes.
+const WESTERN_80_TO_9F: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}', '\u{178}',
+];
+
+/// One byte of a file in Windows' usual Western characters.
+fn western_character(byte: u8) -> char {
+    match byte {
+        0x80..=0x9F => WESTERN_80_TO_9F[usize::from(byte - 0x80)],
+        _ => char::from(byte),
     }
 }
 
@@ -64,25 +81,38 @@ fn parse_timing(line: &str) -> Option<(Ticks, Ticks)> {
     Some((parse_time(start)?, parse_time(end)?))
 }
 
-/// Takes out styling such as `<i>` and `{\an8}`, which BareClip has no way to show.
+/// Takes out styling such as `<i>` and `{\an8}`, which BareClip has no way to show. A `<` or `{`
+/// that nothing closes later on the line is a letter, as in `I <3 you`.
 fn without_styling(line: &str) -> String {
     let mut kept = String::with_capacity(line.len());
     let mut closing = None;
-    for character in line.chars() {
+    for (at, character) in line.char_indices() {
         match closing {
             Some(end) => {
                 if character == end {
                     closing = None;
                 }
             }
-            None => match character {
-                '<' => closing = Some('>'),
-                '{' => closing = Some('}'),
-                other => kept.push(other),
-            },
+            None => {
+                let end = match character {
+                    '<' => Some('>'),
+                    '{' => Some('}'),
+                    _ => None,
+                };
+                match end {
+                    Some(end) if line[at + 1..].contains(end) => closing = Some(end),
+                    _ => kept.push(character),
+                }
+            }
         }
     }
     kept.trim().to_owned()
+}
+
+/// Whether a line is a caption's number, which is only digits.
+fn is_cue_number(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && line.chars().all(|character| character.is_ascii_digit())
 }
 
 /// Every caption in a file that has words and lasts some time, in order of when they start.
@@ -101,12 +131,17 @@ pub fn parse_srt(text: &str) -> Vec<Cue> {
             });
         }
     };
-    for line in text.lines() {
+    let mut rows = text.lines().peekable();
+    while let Some(line) = rows.next() {
         if let Some((start, end)) = parse_timing(line) {
             finish(&mut current);
             current = Some((start, end, Vec::new()));
         } else if line.trim().is_empty() {
             finish(&mut current);
+        } else if is_cue_number(line)
+            && rows.peek().is_some_and(|next| parse_timing(next).is_some())
+        {
+            // The next caption's number, in a file with no blank line before it.
         } else if let Some((_, _, lines)) = &mut current {
             let words = without_styling(line);
             if !words.is_empty() {
@@ -318,5 +353,45 @@ mod tests {
             .collect();
         assert_eq!(decode_subtitles(&big), words);
         assert_eq!(decode_subtitles(b"Caf\xE9"), words, "an older Western file");
+    }
+
+    #[test]
+    fn an_older_western_file_keeps_its_quotes_dashes_and_euro_sign() {
+        assert_eq!(
+            decode_subtitles(b"\x93hi\x94 \x91yes\x92 \x96 \x97 \x85 \x80 \x99"),
+            "\u{201C}hi\u{201D} \u{2018}yes\u{2019} \u{2013} \u{2014} \u{2026} \u{20AC} \u{2122}"
+        );
+    }
+
+    #[test]
+    fn the_places_windows_leaves_empty_keep_their_own_value() {
+        assert_eq!(
+            decode_subtitles(b"\x81\x8D\x8F\x90\x9D\xFF"),
+            "\u{81}\u{8D}\u{8F}\u{90}\u{9D}\u{FF}"
+        );
+    }
+
+    #[test]
+    fn a_bracket_nothing_closes_is_kept_as_a_letter() {
+        let cues = parse_srt(
+            "00:00:01,000 --> 00:00:02,000\nI <3 you\n5 < 10 { not styling\n<i>kept</i> {\\an8}words\n",
+        );
+        assert_eq!(cues[0].text, "I <3 you\n5 < 10 { not styling\nkept words");
+    }
+
+    #[test]
+    fn a_number_straight_before_a_time_starts_the_next_caption() {
+        let cues = parse_srt(
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n",
+        );
+        let words: Vec<&str> = cues.iter().map(|cue| cue.text.as_str()).collect();
+        assert_eq!(words, ["Hello", "World"]);
+    }
+
+    #[test]
+    fn a_caption_that_is_only_a_number_is_kept() {
+        let cues =
+            parse_srt("00:00:01,000 --> 00:00:02,000\n42\n\n00:00:03,000 --> 00:00:04,000\nNext\n");
+        assert_eq!(cues[0].text, "42");
     }
 }
