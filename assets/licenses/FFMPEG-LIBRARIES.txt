@@ -3,7 +3,8 @@ Libraries built into FFmpeg
 
 BareClip's FFmpeg DLLs are a ready-made LGPL build from FFmpeg-Builds/FFmpeg-Builds, and these
 open-source libraries are compiled into them. Each is listed with where its source is and
-the exact version built, then the licence texts follow, each written once.
+the exact version built, then the licence texts follow, each written once. The ARM version's
+DLLs have the same libraries at the same versions, less a few.
 
 Build scripts: https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/autobuild-2026-10-31-12-59
                commit 5031c6f1082414e53688d39e521849905071070d

@@ -7,6 +7,9 @@ publish.workspace = true
 
 # A DLL the installer calls for its Browse button, which opens Windows' Browse For Folder window.
 [lib]
+# Not named setup: Windows on ARM takes a program with that in its name for an installer, and asks
+# for administrator permission before it will run the tests.
+name = "bareclip_browse"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

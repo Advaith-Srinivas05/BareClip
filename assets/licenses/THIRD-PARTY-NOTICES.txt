@@ -12,9 +12,9 @@ DLL files in the install folder. You can replace those DLLs with your own compat
 build of the same FFmpeg version.
 
 Project site:  https://ffmpeg.org
-Build used:    n9.0.2-42-gd7643a0fe3, an LGPL shared build from BtbN/FFmpeg-Builds
-Source code:   https://github.com/FFmpeg/FFmpeg/tree/d7643a0fe3
-Build scripts: https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-01-12-49
+Build used:    n9.0.2-39-g7adfbe40dc, an LGPL shared build from FFmpeg-Builds/FFmpeg-Builds
+Source code:   https://github.com/FFmpeg/FFmpeg/tree/7adfbe40dc
+Build scripts: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-10-31-12-59
 
 These FFmpeg DLLs also contain other open-source libraries compiled into them, such
 as dav1d, SVT-AV1 and Opus. FFMPEG-LIBRARIES.txt lists every one with where its source

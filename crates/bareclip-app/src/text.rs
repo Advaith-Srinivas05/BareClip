@@ -697,6 +697,30 @@ mod tests {
         assert_eq!(version_line(), format!("Version {installer_gets}"));
     }
 
+    /// The LGPL needs the notices to say which FFmpeg the installers really hold.
+    #[test]
+    fn the_notices_credit_the_ffmpeg_that_is_downloaded() {
+        let setup = include_str!("../../../scripts/setup-ffmpeg.ps1");
+        let notices = include_str!("../../../assets/licenses/THIRD-PARTY-NOTICES.txt");
+        let libraries = include_str!("../../../assets/licenses/FFMPEG-LIBRARIES.txt");
+        let values = |start: &str| -> Vec<&str> {
+            setup
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix(start)?.strip_suffix('\''))
+                .collect()
+        };
+
+        let tags = values("$Tag = '");
+        assert_eq!(tags.len(), 1);
+        assert!(notices.contains(tags[0]) && libraries.contains(tags[0]));
+        let names = values("$Name = 'ffmpeg-");
+        assert_eq!(names.len(), 2, "one for x64 and one for ARM64");
+        for name in names {
+            let (version, _) = name.split_once("-win").expect("a build for Windows");
+            assert!(notices.contains(version), "{version}");
+        }
+    }
+
     #[test]
     fn the_export_window_says_what_each_format_will_write() {
         let plan = |format| FullPlan::on_canvas(&[], (1920, 1080)).with_format(format);

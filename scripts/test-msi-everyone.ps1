@@ -41,8 +41,9 @@ New-Item -ItemType Directory -Force $Work | Out-Null
 foreach ($Version in '0.1.0', '0.1.1') {
     & (Join-Path $PSScriptRoot 'build-msi.ps1') -Version $Version -OutDir $Work -SkipBuild
 }
-$Old = Join-Path $Work 'BareClip-0.1.0.msi'
-$New = Join-Path $Work 'BareClip-0.1.1.msi'
+# An ARM PC's end in -arm64.
+$Old = (Get-Item (Join-Path $Work 'BareClip-0.1.0*.msi')).FullName
+$New = (Get-Item (Join-Path $Work 'BareClip-0.1.1*.msi')).FullName
 
 $ExitCode = Invoke-Msi @('/i', "`"$Old`"", '/qb', '/l*v', "`"$Log`"", 'MSIINSTALLPERUSER=""')
 Assert-That ($ExitCode -eq 0) "the older version installed for everyone (exit $ExitCode)"

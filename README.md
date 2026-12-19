@@ -11,11 +11,16 @@ There are no accounts, no cloud, no AI features and no telemetry. BareClip never
 
 ## Download
 
-Get the latest installer: [BareClip.msi](https://github.com/Advaith-Srinivas05/BareClip/releases/latest/download/BareClip.msi). Older versions are on the [Releases](https://github.com/Advaith-Srinivas05/BareClip/releases) page.
+Get the latest installer for your PC's processor:
+
+- Intel or AMD: [BareClip.msi](https://github.com/Advaith-Srinivas05/BareClip/releases/latest/download/BareClip.msi)
+- ARM release: [BareClip-arm64.msi](https://github.com/Advaith-Srinivas05/BareClip/releases/latest/download/BareClip-arm64.msi)
+
+If you aren't sure which you have, open Windows' **Settings**, then **System** and **About**, and look at **System type**. Older versions are on the [Releases](https://github.com/Advaith-Srinivas05/BareClip/releases) page.
 
 The installer asks whether to install for just you or for everyone on the PC, where to install, and which shortcuts to add. Windows may show "Windows protected your PC" the first time you run it. Choose **More info**, then **Run anyway**.
 
-BareClip runs on 64-bit Windows with an Intel or AMD processor, and has been tested on Windows 11. PCs with an ARM processor, such as Snapdragon laptops, aren't supported yet.
+BareClip runs on 64-bit Windows, on Intel, AMD and ARM processors, and has been tested on Windows 11.
 
 ## What it does
 
@@ -140,13 +145,14 @@ While recording the screen, these work from any program, and can be changed in S
 
 ## Limitations
 
-- Windows only, on Intel or AMD processors. There's no ARM version yet.
+- Windows only.
+- On ARM PCs, videos are encoded on the processor rather than the graphics chip.
 - Redrawn videos are saved as H.264 or AV1 in MP4, or as a GIF. HEVC export isn't offered.
 - Recording only one app's sound needs Windows 10 version 2004 or later. Before that, all PC sound is recorded.
 
 ## Building from source
 
-You need Windows, [Rust](https://rustup.rs) stable and PowerShell. The scripts download a pinned, checksummed LGPL build of FFmpeg into `vendor/` the first time they run.
+You need Windows, [Rust](https://rustup.rs) stable, Visual Studio's C++ build tools, [LLVM](https://llvm.org) and PowerShell. The scripts download a pinned, checksummed LGPL build of FFmpeg into `vendor/` the first time they run. Everything is built for the processor of the PC you build on.
 
 ```powershell
 ./scripts/cargo.ps1 run --release -p bareclip-app   # build and run BareClip

@@ -105,15 +105,10 @@ mod tests {
     fn expected_encoders_are_built_in() {
         init().unwrap();
 
-        for name in [
-            "h264_nvenc",
-            "hevc_nvenc",
-            "h264_amf",
-            "h264_qsv",
-            "h264_mf",
-            "aac",
-        ] {
+        for name in ["h264_nvenc", "hevc_nvenc", "h264_amf", "h264_mf", "aac"] {
             assert!(has_encoder(name), "{name} is missing");
         }
+        // Intel makes no ARM processors, so the ARM build of FFmpeg leaves its encoders out.
+        assert_eq!(has_encoder("h264_qsv"), cfg!(target_arch = "x86_64"));
     }
 }

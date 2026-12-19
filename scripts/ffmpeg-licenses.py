@@ -10,7 +10,8 @@ own test turns on for 64-bit Windows, LGPL shared, FFmpeg 9.0. It only reads tho
 text and never runs them. Then it fetches every library's licence files at the exact version
 built, and writes them to assets/licenses/FFMPEG-LIBRARIES.txt.
 
-Run it again whenever scripts/setup-ffmpeg.ps1 points at a different build. It needs git and an
+Run it again whenever scripts/setup-ffmpeg.ps1 points at a different build, on an Intel or AMD PC:
+the ARM build has the same libraries less a few, so the list covers both. It needs git and an
 internet connection, and keeps what it downloads in target/ffmpeg-licenses.
 """
 
@@ -203,6 +204,8 @@ def tidy(text):
 
 
 def main():
+    if "win64" not in (FFMPEG.parent.parent / ".build-name").read_text():
+        raise SystemExit("Run this on an Intel or AMD PC. The ARM build of FFmpeg has fewer libraries.")
     tag = builds_tag()
     scripts, commit = build_scripts(tag)
     found = libraries(scripts)
@@ -238,7 +241,8 @@ def main():
         "",
         "BareClip's FFmpeg DLLs are a ready-made LGPL build from FFmpeg-Builds/FFmpeg-Builds, and these",
         "open-source libraries are compiled into them. Each is listed with where its source is and",
-        "the exact version built, then the licence texts follow, each written once.",
+        "the exact version built, then the licence texts follow, each written once. The ARM version's",
+        "DLLs have the same libraries at the same versions, less a few.",
         "",
         f"Build scripts: {BUILDS.removesuffix('.git')}/tree/{tag}",
         f"               commit {commit}",

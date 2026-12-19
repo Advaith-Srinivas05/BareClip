@@ -18,7 +18,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "assets" / "licenses" / "RUST-LIBRARIES.txt"
 APP = "bareclip-app"
-TARGET = "x86_64-pc-windows-msvc"
+# One list covers both installers.
+TARGETS = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 
 # Files a library keeps its licence in, at its top level.
 LICENCE_NAME = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)([-_.].*)?$", re.I)
@@ -61,7 +62,8 @@ TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
 
 def metadata():
     result = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", TARGET],
+        ["cargo", "metadata", "--format-version", "1", "--locked"]
+        + [f"--filter-platform={target}" for target in TARGETS],
         cwd=ROOT,
         capture_output=True,
         check=True,
