@@ -100,7 +100,7 @@ jobs:
       - name: Keep the installer
         uses: actions/upload-artifact@v7
         with:
-          name: BareClip-installer${{ runner.arch == 'ARM64' && '-arm64' || '' }}
+          name: BareClip-installer-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           path: dist/*.msi
           if-no-files-found: error
           retention-days: 90

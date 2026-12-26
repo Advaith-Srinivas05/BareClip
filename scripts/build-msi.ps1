@@ -1,6 +1,5 @@
-# Builds the release app and packages it as dist/BareClip-<version>.msi, with a copy named
-# dist/BareClip.msi. GitHub's "latest" download link needs a name that never changes.
-# On an ARM PC they are BareClip-<version>-arm64.msi and BareClip-arm64.msi.
+# Builds the release app and packages it as dist/BareClip-<version>-x64.msi, or
+# dist/BareClip-<version>-arm64.msi on an ARM PC. README.md has to link to that file first.
 # Set CARGO_TARGET_DIR to build beside a copy of the app that is still running.
 param(
     [string]$Version,
@@ -13,6 +12,13 @@ $Root = Split-Path -Parent $PSScriptRoot
 & (Join-Path $PSScriptRoot 'setup-ffmpeg.ps1')
 & (Join-Path $PSScriptRoot 'setup-wix.ps1')
 
+$Installer = & (Join-Path $PSScriptRoot 'msi-name.ps1') $Version
+# The README's links name the version, so a new version can't be packaged until they do too.
+$Link = "/releases/download/v$($Installer.Version)/$($Installer.Name)"
+if (-not $Version -and -not (Get-Content (Join-Path $Root 'README.md') -Raw).Contains($Link)) {
+    throw "README.md has no download link ending in $Link. Update its links to this version."
+}
+
 if (-not $SkipBuild) {
     # The app, and the DLL behind the installer's Browse button.
     & (Join-Path $PSScriptRoot 'cargo.ps1') build --release -p bareclip-app -p bareclip-setup --locked
@@ -20,25 +26,16 @@ if (-not $SkipBuild) {
 }
 $Target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
 
-$Manifest = Get-Content (Join-Path $Root 'Cargo.toml') -Raw
-if ($Manifest -notmatch 'version = "(\d+\.\d+\.\d+)"') { throw 'No version found in Cargo.toml.' }
-if (-not $Version) { $Version = $Matches[1] }
-
-# setup-ffmpeg.ps1 picked the build for this kind of processor, and the installer has to match it.
-$Arm = (Get-Content (Join-Path $Root 'vendor\ffmpeg\.build-name') -Raw) -match 'winarm64'
-$Arch = if ($Arm) { 'arm64' } else { 'x64' }
-$Suffix = if ($Arm) { '-arm64' } else { '' }
-
 $Wix = Join-Path $Root 'vendor\wix'
 $Dist = if ($OutDir) { $OutDir } else { Join-Path $Root 'dist' }
 $Work = Join-Path $Root 'target\msi'
 New-Item -ItemType Directory -Force $Dist, $Work | Out-Null
 
 $Object = Join-Path $Work 'bareclip.wixobj'
-$Msi = Join-Path $Dist "BareClip-$Version$Suffix.msi"
+$Msi = Join-Path $Dist $Installer.Name
 
-& (Join-Path $Wix 'candle.exe') -nologo -arch $Arch -ext WixUIExtension -ext WixUtilExtension `
-    "-dVersion=$Version" `
+& (Join-Path $Wix 'candle.exe') -nologo -arch $Installer.Arch -ext WixUIExtension -ext WixUtilExtension `
+    "-dVersion=$($Installer.Version)" `
     "-dRepoDir=$Root" `
     "-dBrandDir=$(Join-Path $Root 'assets\brand')" `
     "-dInstallerDir=$(Join-Path $Root 'installer')" `
@@ -54,8 +51,6 @@ if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the installer.' }
     -sice:ICE38 -sice:ICE43 -sice:ICE57 `
     -out $Msi $Object
 if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the installer.' }
-
-if (-not $OutDir) { Copy-Item $Msi (Join-Path $Dist "BareClip$Suffix.msi") -Force }
 
 $Size = (Get-Item $Msi).Length / 1MB
 Write-Host ("Built {0} ({1:N1} MB)" -f $Msi, $Size)

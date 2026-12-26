@@ -13,8 +13,8 @@ There are no accounts, no cloud, no AI features and no telemetry. BareClip never
 
 Get the latest installer for your PC's processor:
 
-- Intel or AMD: [BareClip.msi](https://github.com/Advaith-Srinivas05/BareClip/releases/latest/download/BareClip.msi)
-- ARM release: [BareClip-arm64.msi](https://github.com/Advaith-Srinivas05/BareClip/releases/latest/download/BareClip-arm64.msi)
+- Intel or AMD: [BareClip-1.3.2-x64.msi](https://github.com/Advaith-Srinivas05/BareClip/releases/download/v1.3.2/BareClip-1.3.2-x64.msi)
+- ARM: [BareClip-1.3.2-arm64.msi](https://github.com/Advaith-Srinivas05/BareClip/releases/download/v1.3.2/BareClip-1.3.2-arm64.msi)
 
 If you aren't sure which you have, open Windows' **Settings**, then **System** and **About**, and look at **System type**. Older versions are on the [Releases](https://github.com/Advaith-Srinivas05/BareClip/releases) page.
 

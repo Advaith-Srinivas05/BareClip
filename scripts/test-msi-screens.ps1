@@ -3,7 +3,7 @@
 # for about a minute, so leave them alone. Pass -Pictures to save each page. Pass
 # -InstallForEveryone on an administrator account to press Install on the Everyone path too,
 # which asks for administrator permission unless Windows is set not to. Pass -MsiPath to test
-# another file than the newest dist\BareClip.msi or dist\BareClip-arm64.msi.
+# another file than this version's in dist.
 param([string]$Pictures, [switch]$InstallForEveryone, [string]$MsiPath)
 $ErrorActionPreference = 'Stop'
 
@@ -11,9 +11,7 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Msi = if ($MsiPath) { $MsiPath } else {
-    (Get-ChildItem (Join-Path $Root 'dist') -Filter 'BareClip*.msi' |
-        Where-Object Name -in 'BareClip.msi', 'BareClip-arm64.msi' | Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1).FullName
+    Join-Path $Root "dist\$((& (Join-Path $PSScriptRoot 'msi-name.ps1')).Name)"
 }
 if (-not $Msi -or -not (Test-Path $Msi)) { throw 'No MSI found. Run scripts/build-msi.ps1 first.' }
 
@@ -245,7 +243,7 @@ try {
             # The version only has to stay above whatever is being released.
             $Work = Join-Path $Root 'target\msi\everyone-pages'
             [void](& (Join-Path $PSScriptRoot 'build-msi.ps1') -Version '9.9.9' -OutDir $Work -SkipBuild)
-            $Newer = (Get-Item (Join-Path $Work 'BareClip-9.9.9*.msi')).FullName
+            $Newer = Join-Path $Work (& (Join-Path $PSScriptRoot 'msi-name.ps1') '9.9.9').Name
             $UpgradeLog = Join-Path $env:TEMP 'bareclip-msi-everyone-upgrade.log'
             $Installer = Start-Process msiexec.exe -ArgumentList @('/i', "`"$Newer`"", '/l*v!', "`"$UpgradeLog`"") -PassThru
             [void](Wait-Control 'I accept the terms in the License Agreement')

@@ -1,13 +1,12 @@
 # Installs the MSI for the current user, checks the installed app really runs on its
 # own, then uninstalls it and checks nothing was left behind.
-# -MsiPath tests a particular file instead of the newest in dist.
+# -MsiPath tests a particular file instead of this version's in dist.
 param([string]$MsiPath)
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Msi = if ($MsiPath) { Get-Item $MsiPath } else {
-    Get-ChildItem (Join-Path $Root 'dist') -Filter 'BareClip-*.msi' |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    Get-Item (Join-Path $Root "dist\$((& (Join-Path $PSScriptRoot 'msi-name.ps1')).Name)") -ErrorAction Ignore
 }
 if (-not $Msi) { throw 'No MSI found. Run scripts/build-msi.ps1 first.' }
 

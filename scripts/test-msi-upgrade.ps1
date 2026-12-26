@@ -35,9 +35,8 @@ New-Item -ItemType Directory -Force $Work | Out-Null
 foreach ($Version in '0.1.0', '0.1.1') {
     & (Join-Path $PSScriptRoot 'build-msi.ps1') -Version $Version -OutDir $Work -SkipBuild
 }
-# An ARM PC's end in -arm64.
-$Old = (Get-Item (Join-Path $Work 'BareClip-0.1.0*.msi')).FullName
-$New = (Get-Item (Join-Path $Work 'BareClip-0.1.1*.msi')).FullName
+$Old = Join-Path $Work (& (Join-Path $PSScriptRoot 'msi-name.ps1') '0.1.0').Name
+$New = Join-Path $Work (& (Join-Path $PSScriptRoot 'msi-name.ps1') '0.1.1').Name
 
 $ExitCode = Invoke-Msi @('/i', "`"$Old`"", '/qn', '/l*v', "`"$Log`"")
 Assert-That ($ExitCode -eq 0) "the older version installed (exit $ExitCode)"
@@ -117,9 +116,7 @@ Assert-That (-not (Test-Path $Chosen)) 'the chosen folder is gone'
 # The real first release, if it is here, only knows about the parent folder. Upgrading from it has
 # to find its install and stay there.
 $Released = Join-Path $Root 'dist\BareClip-0.1.0.msi'
-$Current = (Get-ChildItem (Join-Path $Root 'dist') -Filter 'BareClip*.msi' |
-    Where-Object Name -in 'BareClip.msi', 'BareClip-arm64.msi' | Sort-Object LastWriteTime -Descending |
-    Select-Object -First 1).FullName
+$Current = Join-Path $Root "dist\$((& (Join-Path $PSScriptRoot 'msi-name.ps1')).Name)"
 if (Test-Path $Released) {
     $ExitCode = Invoke-Msi @('/i', "`"$Released`"", '/qn', '/l*v', "`"$Log`"", "INSTALLPARENT=`"$Parent\`"")
     Assert-That ($ExitCode -eq 0) "the real 0.1.0 installed (exit $ExitCode)"
