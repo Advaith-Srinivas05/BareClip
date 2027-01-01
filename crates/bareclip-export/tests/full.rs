@@ -1287,6 +1287,7 @@ fn the_background_colour_fills_bars_and_dead_space_and_keeps_its_length() {
     let report = run_layered(&job);
 
     assert_eq!(report.frames, 90);
+    assert_eq!((report.black_frames, report.background), (30, [0, 0, 255]));
     let mut reader = PictureReader::open(&job.output).expect("the export opens");
     let mut frame = 0;
     while let Some(picture) = reader.next_picture().expect("it decodes") {

@@ -69,7 +69,7 @@ pub fn route_for(videos: &[MediaInfo], has_gaps: bool) -> Route {
     }
     if has_gaps && !can_write_gaps(&first.video.codec) {
         return Route::Full(format!(
-            "Dead space can't be added to {} video by copying it.",
+            "Gaps can't be added to {} video by copying it.",
             first.video.codec
         ));
     }

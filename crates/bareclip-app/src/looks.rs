@@ -204,7 +204,7 @@ pub(super) struct FilterSource {
     coming: Option<Receiver<Option<DecodedPicture>>>,
     picture: Option<DecodedPicture>,
     /// The clip's own picture, if it is an image, which is shown instead of reading one.
-    still: Option<Arc<StillPicture>>,
+    pub(super) still: Option<Arc<StillPicture>>,
 }
 
 /// The pictures that the panels have made.
@@ -214,10 +214,19 @@ pub(super) struct LookPictures {
     drawer_failed: bool,
     transitions: HashMap<TransitionKind, TextureHandle>,
     filters: HashMap<(MediaId, Filter), TextureHandle>,
-    effects: HashMap<(MediaId, EffectKind), TextureHandle>,
-    source: Option<FilterSource>,
+    pub(super) effects: HashMap<(MediaId, EffectKind), TextureHandle>,
+    pub(super) source: Option<FilterSource>,
     hover: Option<KindHover<TransitionKind>>,
     effect_hover: Option<KindHover<EffectKind>>,
+}
+
+impl LookPictures {
+    /// Forgets the cards, and the picture they are drawn from, of everything not kept.
+    pub(super) fn keep(&mut self, kept: impl Fn(MediaId) -> bool) {
+        self.filters.retain(|(media, _), _| kept(*media));
+        self.effects.retain(|(media, _), _| kept(*media));
+        self.source.take_if(|source| !kept(source.media));
+    }
 }
 
 impl Editor {
@@ -778,13 +787,17 @@ impl Editor {
 
     /// Gets the selected clip's picture for the filter cards, without holding up the window.
     fn source_for_filters(&mut self, ctx: &egui::Context, clip: Clip) {
-        let same = self
-            .look_pictures
-            .source
-            .as_ref()
-            .is_some_and(|source| source.media == clip.media);
+        let still = self.entry(clip.media).and_then(|entry| entry.still.clone());
+        let picture_id = |still: &Option<Arc<StillPicture>>| still.as_ref().map(|still| still.id);
+        // While a colour is dragged the cards wait, rather than start over on every frame.
+        let held = ctx.input(|input| input.pointer.any_down());
+        let same = self.look_pictures.source.as_ref().is_some_and(|source| {
+            source.media == clip.media && (held || picture_id(&source.still) == picture_id(&still))
+        });
         if !same {
-            let still = self.entry(clip.media).and_then(|entry| entry.still.clone());
+            // Titles and shapes are drawn again when they change, which can be while another clip
+            // is selected, so their cards are never kept.
+            self.look_pictures.keep(|media| !media.is_title());
             let path = self.entry(clip.media).map(|entry| entry.info.path.clone());
             let coming = match (&still, path) {
                 (None, Some(path)) => {

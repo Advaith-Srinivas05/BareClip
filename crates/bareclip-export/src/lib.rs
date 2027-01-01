@@ -9,6 +9,7 @@ mod sound;
 
 use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
 
+use bareclip_core::canvas::Colour;
 use bareclip_media::{ExportReport, ExportRequest, MediaError, MediaInfo, export, probe};
 
 pub use full::export_full;
@@ -37,7 +38,9 @@ pub struct FullReport {
     pub direct_frames: u64,
     /// Frames that only showed the previous picture again.
     pub repeated_frames: u64,
+    /// Frames with nothing on them but the background, which is black unless changed.
     pub black_frames: u64,
+    pub background: Colour,
     pub encoder: String,
     /// The graphics chip that drew frames, if any frame needed one.
     pub gpu: Option<String>,

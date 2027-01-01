@@ -12,6 +12,7 @@ use std::{
 };
 
 use bareclip_core::{
+    canvas::BLACK,
     picture::BlackPicture,
     time::{TICKS_PER_SECOND, Ticks},
     timeline::TimeRange,
@@ -228,6 +229,7 @@ pub fn export_full(
         direct_frames: 0,
         repeated_frames: 0,
         black_frames: 0,
+        background: BLACK,
         encoder,
         gpu: None,
         audio_tracks: settings.sound_tracks.len(),

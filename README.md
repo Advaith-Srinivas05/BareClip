@@ -39,7 +39,7 @@ BareClip runs on 64-bit Windows, on Intel, AMD and ARM processors, and has been 
 - Several video and sound rows, with clips you can split, trim, move, copy and duplicate
 - Select several clips with Ctrl or Shift and move, copy, duplicate or delete them together
 - Snapping, timeline zoom, and undo and redo for every change
-- Gaps left by deleted clips stay until you remove them, and export as black and silence
+- Gaps left by deleted clips stay until you remove them, and export as the background colour (black unless you change it) and silence
 - Project files that save themselves as you work and recover after a crash
 - Rename videos within a project
 - Right-click a video or song in File Explorer and choose **Edit with BareClip** to add it to the timeline. On Windows 11 it's under **Show more options**.

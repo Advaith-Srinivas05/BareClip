@@ -896,6 +896,15 @@ impl Default for TimelineState {
 }
 
 impl TimelineState {
+    /// Ends whatever drag is under way.
+    pub fn let_go(&mut self) {
+        self.snap_line = None;
+        self.trim_aligned = None;
+        self.drag = TimelineDrag::None;
+        self.scrubbed_to = None;
+        self.frozen_total = None;
+    }
+
     /// How long the whole scrollable timeline is, including the empty part after the
     /// last clip.
     fn extent(total: Ticks) -> Ticks {
@@ -2513,11 +2522,7 @@ pub fn timeline(
         if matches!(state.drag, TimelineDrag::Trim(..)) {
             events.trim_finished = true;
         }
-        state.snap_line = None;
-        state.trim_aligned = None;
-        state.drag = TimelineDrag::None;
-        state.scrubbed_to = None;
-        state.frozen_total = None;
+        state.let_go();
     }
 
     // A right-click opens the menu on what is under it, without moving the playhead.
@@ -2750,7 +2755,7 @@ pub fn timeline(
         && state.drag == TimelineDrag::None
     {
         let band = gap_rect(gap, stack_top, stack_bottom).intersect(area);
-        let hint = "Close this dead space (Delete when it is selected)";
+        let hint = "Close this gap (Delete when it is selected)";
         if band.width() >= GAP_BUTTON_WIDTH + 8.0 {
             let place =
                 Rect::from_center_size(band.center(), vec2(GAP_BUTTON_WIDTH, 26.0)).intersect(area);

@@ -40,7 +40,7 @@ impl fmt::Display for MediaError {
             }
             Self::CannotJoin(reason) => f.write_str(reason),
             Self::GapNeedsEncoder => f.write_str(
-                "Dead space can't be written for this video's format. Remove the gaps to export it.",
+                "Gaps can't be written for this video's format. Remove the gaps to export it.",
             ),
             Self::Render(reason) => f.write_str(reason),
             Self::CannotChangeTags(reason) => f.write_str(reason),

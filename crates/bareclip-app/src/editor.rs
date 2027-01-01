@@ -1292,6 +1292,13 @@ impl Editor {
     fn start_new_project(&mut self) {
         self.wait_for_auto_save();
         self.preview.pause(self.project.tracks.played_videos());
+        // Nothing keeps the old videos open, so their files can be moved or deleted straight away.
+        for entry in &self.media {
+            self.preview.close(entry.id);
+        }
+        self.preview.set_sound(Vec::new(), Ticks(0));
+        self.layer_pictures.keep_clips(|_| false);
+        self.look_pictures.keep(|_| false);
         self.media.clear();
         self.project = Snapshot::default();
         self.history = History::default();
@@ -1311,7 +1318,10 @@ impl Editor {
         self.notice = None;
         self.renaming = None;
         self.media_rename = None;
+        // A drag may still be going, and where it began means nothing in the next project.
         self.timeline_state = TimelineState::default();
+        self.trim_origin = None;
+        self.resume_after_scrub = false;
         self.seek(Ticks(0));
         self.project_name = project::DEFAULT_NAME.to_owned();
         self.project_path = None;
@@ -1851,6 +1861,15 @@ impl Editor {
         }
     }
 
+    /// Ends a drag on the timeline still going with no button down. The timeline does this itself,
+    /// unless it was hidden before the button came up.
+    fn let_go_of_timeline(&mut self) {
+        self.timeline_state.let_go();
+        if let Some(origin) = self.trim_origin.take() {
+            self.seek(origin.playhead);
+        }
+    }
+
     /// Playback waits while the playhead is moved by hand, so the picture can follow the
     /// pointer, and carries on from wherever it lands.
     fn hold_playback_while_scrubbing(&mut self) {
@@ -2278,6 +2297,7 @@ impl Editor {
         let tracks = &self.project.tracks;
         self.layer_pictures
             .keep_clips(|clip| tracks.clip(clip).is_some());
+        self.look_pictures.keep(|media| !ids.contains(&media));
         self.after_timeline_change();
         self.history.rewrite(&self.project, forget);
     }
@@ -3508,13 +3528,16 @@ impl Editor {
         if consume(Modifiers::COMMAND, Key::V) {
             self.paste_clip();
         }
-        if consume(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-            || consume(Modifiers::COMMAND, Key::Y)
-        {
-            self.redo();
-        }
-        if consume(Modifiers::COMMAND, Key::Z) {
-            self.undo();
+        // A drag goes on changing the project, and a change after an undo couldn't be undone.
+        if !ctx.input(|input| input.pointer.any_down()) {
+            if consume(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || consume(Modifiers::COMMAND, Key::Y)
+            {
+                self.redo();
+            }
+            if consume(Modifiers::COMMAND, Key::Z) {
+                self.undo();
+            }
         }
         if consume(Modifiers::NONE, Key::Space) {
             self.toggle_playback();
@@ -3680,6 +3703,9 @@ impl Editor {
         self.seek_bar_held = false;
         self.timeline_panel(ui, palette);
         self.stage(ui, palette);
+        if !ctx.input(|input| input.pointer.any_down()) {
+            self.let_go_of_timeline();
+        }
         self.hold_playback_while_scrubbing();
         self.settle_title_edit(&ctx);
         self.remove_dialog(&ctx, palette);
@@ -5204,7 +5230,7 @@ impl Editor {
                 ui.add_space(TOOL_SLOT);
             } else if ui
                 .add(tool(icons::TRASH_2, "Delete"))
-                .on_hover_text("Delete the selected clip or dead space (Delete)")
+                .on_hover_text("Delete the selected clip or gap (Delete)")
                 .clicked()
             {
                 self.delete_selected();
@@ -6061,7 +6087,7 @@ impl Editor {
                         "This video has gaps",
                     );
                     ui.add_space(12.0);
-                    ui.label(text::gap_warning(gaps.len(), gap_length));
+                    ui.label(text::gap_warning(gaps.len(), gap_length, self.project.canvas.background));
                     ui.add_space(4.0);
                     ui.colored_label(
                         palette.text_muted,
@@ -10771,6 +10797,27 @@ mod tests {
     }
 
     #[test]
+    fn the_gap_warning_says_black_only_when_gaps_come_out_black() {
+        let ctx = context();
+        let mut editor = open_gap_warning(&ctx);
+        let warning = |editor: &mut Editor| {
+            let output = run_frame(&ctx, editor, vec![]);
+            let said = text_in(&output, screen());
+            let found = said
+                .into_iter()
+                .find(|text| text.contains("will export as"));
+            found.expect("the warning is showing")
+        };
+        assert!(warning(&mut editor).contains("black"));
+
+        editor.project.canvas.background = [200, 30, 30];
+
+        let said = warning(&mut editor);
+        assert!(said.contains("background colour"), "{said}");
+        assert!(!said.contains("black"), "{said}");
+    }
+
+    #[test]
     fn the_gap_warning_can_keep_the_gaps_and_carry_on() {
         let ctx = context();
         let mut editor = open_gap_warning(&ctx);
@@ -11528,6 +11575,134 @@ mod tests {
         end_drag(&ctx, &mut editor, to);
         assert!(editor.preview.is_playing());
         assert!(!editor.resume_after_scrub);
+    }
+
+    /// The start of a drag along the ruler, and where it goes.
+    fn ruler_drag(editor: &Editor) -> (egui::Pos2, egui::Pos2) {
+        let scale = editor.timeline_state.scale;
+        let y = editor.timeline_state.track.top() - 12.0;
+        (
+            pos2(scale.x_of(Ticks::from_seconds(1.0)), y),
+            pos2(scale.x_of(Ticks::from_seconds(2.0)), y),
+        )
+    }
+
+    /// Hides the timeline or puts a dialog over it, and brings it back.
+    type OutOfReach = (
+        &'static str,
+        fn(&egui::Context, &mut Editor),
+        fn(&egui::Context, &mut Editor),
+    );
+
+    const OUT_OF_REACH: [OutOfReach; 2] = [
+        (
+            "hidden",
+            |ctx, editor| {
+                let keys = key_event(Key::Num3, Modifiers::COMMAND | Modifiers::ALT);
+                run_frame(ctx, editor, keys);
+                let_timeline_finish(ctx, editor);
+            },
+            |ctx, editor| {
+                editor.timeline_open = true;
+                let_timeline_finish(ctx, editor);
+            },
+        ),
+        (
+            "behind a dialog",
+            |ctx, editor| {
+                run_frame(ctx, editor, key_event(Key::E, Modifiers::COMMAND));
+                let_dialog_open(ctx, editor);
+            },
+            |ctx, editor| {
+                editor.export_state = ExportState::Closed;
+                let_dialog_open(ctx, editor);
+            },
+        ),
+    ];
+
+    #[test]
+    fn moving_the_playhead_ends_even_if_the_timeline_goes_before_the_mouse_is_let_go() {
+        for (how, hide, show) in OUT_OF_REACH {
+            let ctx = context();
+            let mut editor = with_videos(&ctx, &[test_clip()]);
+            let (from, to) = ruler_drag(&editor);
+
+            begin_drag(&ctx, &mut editor, from, to);
+            hide(&ctx, &mut editor);
+            end_drag(&ctx, &mut editor, to);
+            show(&ctx, &mut editor);
+
+            assert_eq!(editor.timeline_state.drag, TimelineDrag::None, "{how}");
+            editor.toggle_playback();
+            run_frame(&ctx, &mut editor, vec![]);
+            assert!(editor.preview.is_playing(), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_trim_ends_even_if_the_timeline_goes_before_the_mouse_is_let_go() {
+        for (how, hide, show) in OUT_OF_REACH {
+            let ctx = context();
+            let (mut editor, y, _, end_x) = trim_setup(&ctx, 1.0);
+            let whole = editor.project.tracks.duration();
+            let to = pos2(end_x - 100.0, y);
+
+            begin_drag(&ctx, &mut editor, pos2(end_x, y), to);
+            hide(&ctx, &mut editor);
+            end_drag(&ctx, &mut editor, to);
+            show(&ctx, &mut editor);
+
+            assert!(editor.project.tracks.duration() < whole, "{how}");
+            assert_eq!(editor.position(), Ticks::from_seconds(1.0), "{how}");
+            editor.seek(Ticks::from_seconds(0.5));
+            assert_eq!(editor.playhead(), Ticks::from_seconds(0.5), "{how}");
+        }
+    }
+
+    #[test]
+    fn undo_waits_for_the_mouse_to_be_let_go_so_a_trim_can_always_be_undone() {
+        let ctx = context();
+        let (mut editor, y, _, end_x) = trim_setup(&ctx, 1.0);
+        let whole = editor.project.tracks.duration();
+        let to = pos2(end_x - 100.0, y);
+
+        begin_drag(&ctx, &mut editor, pos2(end_x, y), to);
+        run_frame(&ctx, &mut editor, key_event(Key::Z, Modifiers::COMMAND));
+        run_frame(&ctx, &mut editor, moved(to - vec2(20.0, 0.0)));
+        end_drag(&ctx, &mut editor, to - vec2(20.0, 0.0));
+        assert!(editor.project.tracks.duration() < whole, "it was trimmed");
+
+        run_frame(&ctx, &mut editor, key_event(Key::Z, Modifiers::COMMAND));
+        assert_eq!(editor.project.tracks.duration(), whole);
+    }
+
+    #[test]
+    fn a_drag_under_way_stays_behind_when_the_project_changes() {
+        let ctx = context();
+        let folder = project_folder("drag-left");
+        let other = folder.join("other.bareclip");
+        assert!(with_videos(&ctx, &[test_clip()]).save_to(&other));
+
+        // With Auto Save on, Ctrl+N asks nothing even halfway through a trim.
+        let (mut editor, y, _, end_x) = trim_setup(&ctx, 1.0);
+        assert!(editor.save_to(&folder.join("first.bareclip")));
+        editor.settings.auto_save = true;
+        let to = pos2(end_x - 100.0, y);
+        begin_drag(&ctx, &mut editor, pos2(end_x, y), to);
+        run_frame(&ctx, &mut editor, key_event(Key::N, Modifiers::COMMAND));
+        assert!(editor.media.is_empty(), "it is a new project");
+        assert_eq!(editor.playhead(), Ticks(0));
+        end_drag(&ctx, &mut editor, to);
+        assert_eq!(editor.playhead(), Ticks(0));
+
+        // Playback waiting for the playhead to be let go doesn't start the next project playing.
+        let mut editor = with_videos(&ctx, &[test_clip()]);
+        let (from, to) = ruler_drag(&editor);
+        editor.toggle_playback();
+        begin_drag(&ctx, &mut editor, from, to);
+        editor.open_project(&ctx, &other);
+        end_drag(&ctx, &mut editor, to);
+        assert!(!editor.preview.is_playing());
     }
 
     #[test]
@@ -12612,6 +12787,33 @@ mod tests {
         editor.undo();
         run_frame(&ctx, &mut editor, vec![]);
         assert!(editor.notice.is_none(), "{:?}", editor.notice);
+    }
+
+    #[test]
+    fn leaving_a_project_frees_its_videos_straight_away() {
+        let ctx = context();
+        let folder = project_folder("freed");
+        let other = folder.join("other.bareclip");
+        assert!(with_videos(&ctx, &[test_clip()]).save_to(&other));
+        for (how, opened) in [("new", None), ("open", Some(&other))] {
+            let video = folder.join(format!("{how}.mp4"));
+            std::fs::copy(test_clip(), &video).expect("the video copies");
+            let mut editor = with_videos(&ctx, &[&video]);
+            editor.seek(Ticks::from_seconds(0.5));
+            run_frame(&ctx, &mut editor, vec![]);
+            let old = editor.media[0].id;
+            assert!(editor.preview.has_open(old), "playing it opened the file");
+
+            match opened {
+                Some(project) => editor.open_project(&ctx, project),
+                None => editor.start_new_project(),
+            }
+            run_frame(&ctx, &mut editor, vec![]);
+
+            // Windows refuses this for as long as anything has the file open.
+            once_free(|| std::fs::rename(&video, folder.join(format!("{how}-moved.mp4"))));
+            assert!(!editor.preview.has_open(old), "{how}");
+        }
     }
 
     #[test]
@@ -14730,6 +14932,34 @@ mod tests {
         editor.last_autosave_at = Instant::now() - Duration::from_secs(3600);
         run_frame(ctx, editor, vec![]);
         editor.recovery.as_mut().expect("it is on").wait();
+    }
+
+    #[test]
+    fn work_on_a_project_whose_name_isnt_unicode_comes_back_after_a_crash() {
+        use std::os::windows::ffi::OsStringExt;
+        let ctx = context();
+        let folder = project_folder("broken-project");
+        let mut name = std::ffi::OsString::from_wide(&[0x61, 0xD83D]);
+        name.push(".bareclip");
+        let path = folder.join(name);
+        let mut first = with_storage(&ctx, &folder);
+        first.import(&ctx, &[test_clip().to_path_buf()]);
+        settle(&ctx, &mut first);
+        assert!(first.save_to(&path), "Windows allows the name");
+        let id = first.media[0].id;
+        first.add_to_timeline(id);
+        autosave_now(&ctx, &mut first);
+        crash(first);
+
+        let mut second = with_storage(&ctx, &folder);
+        assert_eq!(second.recovery_offers.len(), 1);
+        restore(&ctx, &mut second);
+        settle(&ctx, &mut second);
+
+        assert_eq!(clip_count(&second), 1);
+        assert_eq!(second.project_path.as_deref(), Some(path.as_path()));
+        assert!(second.save(), "it goes back in the same file");
+        assert_eq!(clips_in(&path), 1);
     }
 
     /// Ends a run the way a crash does: the copy stays, and the lock is released.
@@ -18175,6 +18405,99 @@ mod tests {
         click_named(&ctx, &mut editor, "Effect None");
         run_frame(&ctx, &mut editor, vec![]);
         assert!(!effects(&editor).any());
+    }
+
+    /// A card already drawn for an effect, as if there were a graphics chip to draw it.
+    fn pretend_card(ctx: &egui::Context, editor: &mut Editor, media: MediaId) {
+        let picture = egui::ColorImage::filled([1, 1], Color32::RED);
+        let texture = ctx.load_texture("card", picture, TextureOptions::LINEAR);
+        let cards = &mut editor.look_pictures.effects;
+        cards.insert((media, EffectKind::Vhs), texture);
+    }
+
+    #[test]
+    fn effect_cards_are_drawn_again_once_a_shapes_colour_has_changed() {
+        let ctx = context();
+        let mut editor = with_videos(&ctx, &[test_clip()]);
+        let video = editor.media[0].id;
+        let square = bareclip_core::art::item_named("square").expect("it is in the library");
+        editor.add_art(Art::of(square), Ticks(0), None, None);
+        let id = editor.selected.expect("the shape is selected");
+        let clip = editor.project.tracks.clip(id).expect("it is there");
+        editor.right_panel = Some(RightPanel::Tool(LookTab::Effects));
+        run_frame(&ctx, &mut editor, vec![]);
+        let same_picture = |editor: &Editor| {
+            let source = editor.look_pictures.source.as_ref().expect("it is shown");
+            let now = editor
+                .entry(clip.media)
+                .and_then(|entry| entry.still.as_ref());
+            source.still.as_ref().map(|still| still.id) == now.map(|still| still.id)
+        };
+        assert!(same_picture(&editor));
+        pretend_card(&ctx, &mut editor, clip.media);
+        pretend_card(&ctx, &mut editor, video);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert_eq!(editor.look_pictures.effects.len(), 2, "nothing changed");
+
+        editor.change_art(clip.media, |art| art.fill = Some([10, 200, 30]));
+        for _ in 0..2 {
+            run_frame(&ctx, &mut editor, vec![]);
+        }
+
+        assert!(same_picture(&editor));
+        let left: Vec<MediaId> = editor
+            .look_pictures
+            .effects
+            .keys()
+            .map(|(media, _)| *media)
+            .collect();
+        assert_eq!(left, [video], "a video's cards are still right");
+
+        // Changed while another clip is selected, as an undo or a change to a row of captions does.
+        pretend_card(&ctx, &mut editor, clip.media);
+        editor.selected = Some(picture_clip_of(&editor, video));
+        run_frame(&ctx, &mut editor, vec![]);
+        editor.change_art(clip.media, |art| art.fill = Some([200, 10, 30]));
+        editor.selected = Some(id);
+        for _ in 0..2 {
+            run_frame(&ctx, &mut editor, vec![]);
+        }
+        assert!(same_picture(&editor));
+        assert!(
+            !editor
+                .look_pictures
+                .effects
+                .contains_key(&(clip.media, EffectKind::Vhs))
+        );
+    }
+
+    fn picture_clip_of(editor: &Editor, media: MediaId) -> ClipId {
+        let rows = editor.project.tracks.picture_tracks();
+        let mut clips = rows.iter().flat_map(Timeline::clips);
+        clips
+            .find(|clip| clip.media == media)
+            .expect("it is there")
+            .id
+    }
+
+    #[test]
+    fn cards_go_with_the_videos_they_show() {
+        let ctx = context();
+        let mut editor = with_videos(&ctx, &[test_clip(), test_clip()]);
+        let (first, second) = (editor.media[0].id, editor.media[1].id);
+        editor.selected = Some(picture_clip_of(&editor, second));
+        editor.right_panel = Some(RightPanel::Tool(LookTab::Effects));
+        run_frame(&ctx, &mut editor, vec![]);
+        pretend_card(&ctx, &mut editor, first);
+        pretend_card(&ctx, &mut editor, second);
+
+        editor.remove_media(first);
+        assert_eq!(editor.look_pictures.effects.len(), 1);
+        assert!(editor.look_pictures.source.is_some());
+
+        editor.start_new_project();
+        assert!(editor.look_pictures.effects.is_empty());
+        assert!(editor.look_pictures.source.is_none());
     }
 
     #[test]

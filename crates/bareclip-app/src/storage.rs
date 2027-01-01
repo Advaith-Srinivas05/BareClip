@@ -1,8 +1,10 @@
 //! What the app keeps between runs: its settings, and recovery copies of unsaved work.
 
 use std::{
+    ffi::OsString,
     fs::{self, File, OpenOptions, TryLockError},
     io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -492,12 +494,55 @@ fn put_over(file: &mut Value, settings: Value) {
 
 /// A recovery copy: the project, and which file it would be saved to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredRecord", into = "StoredRecord")]
 pub struct RecoveryRecord {
     pub saved_path: Option<PathBuf>,
     pub project: ProjectFile,
     /// The project's own file holds work that isn't here, so Auto Save would drop it from there.
-    #[serde(default)]
     pub parts_missing: bool,
+}
+
+/// A recovery copy as it is written down. Text can't hold a path that isn't valid Unicode, so one
+/// goes in `odd_path` instead, as the numbers Windows keeps it as. A version that doesn't know
+/// that field restores the work as a project that hasn't been saved yet.
+#[derive(Serialize, Deserialize)]
+struct StoredRecord {
+    saved_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    odd_path: Option<Vec<u16>>,
+    project: ProjectFile,
+    #[serde(default)]
+    parts_missing: bool,
+}
+
+impl From<RecoveryRecord> for StoredRecord {
+    fn from(record: RecoveryRecord) -> Self {
+        let (odd_path, saved_path) = match record.saved_path {
+            Some(path) if path.to_str().is_none() => {
+                (Some(path.as_os_str().encode_wide().collect()), None)
+            }
+            path => (None, path),
+        };
+        Self {
+            saved_path,
+            odd_path,
+            project: record.project,
+            parts_missing: record.parts_missing,
+        }
+    }
+}
+
+impl From<StoredRecord> for RecoveryRecord {
+    fn from(stored: StoredRecord) -> Self {
+        let odd_path = stored
+            .odd_path
+            .map(|path| OsString::from_wide(&path).into());
+        Self {
+            saved_path: stored.saved_path.or(odd_path),
+            project: stored.project,
+            parts_missing: stored.parts_missing,
+        }
+    }
 }
 
 impl RecoveryRecord {
@@ -603,10 +648,8 @@ impl Recovery {
     pub fn write(&mut self, record: &RecoveryRecord) {
         self.finish_worker();
         let path = self.path.clone();
-        let Ok(text) = serde_json::to_string(record) else {
-            return;
-        };
-        self.worker = Some(thread::spawn(move || write_atomic(&path, text.as_bytes())));
+        let text = serde_json::to_string(record).map_err(io::Error::other);
+        self.worker = Some(thread::spawn(move || write_atomic(&path, text?.as_bytes())));
     }
 
     /// Writes the copy that takes over from the one the work was restored from, which goes once
@@ -1390,6 +1433,44 @@ mod tests {
 
         copy.discard();
         assert!(orphaned_recoveries(&folder).is_empty());
+    }
+
+    #[test]
+    fn a_copy_keeps_a_project_path_that_isnt_unicode() {
+        let odd = OsString::from_wide(&[0x61, 0xD83D, 0x62]);
+        let work = RecoveryRecord {
+            saved_path: Some(Path::new(r"D:\work").join(odd)),
+            ..record("half an emoji")
+        };
+        let folder = temporary_folder("odd-path");
+        let mut crashed = Recovery::start(&folder).expect("it can start");
+        crashed.write(&work);
+        crashed.abandon();
+
+        let copy = orphaned_recoveries(&folder).remove(0);
+
+        assert_eq!(copy.read().expect("it can be read"), work);
+        // Versions before this one bring the work back as a project not saved yet.
+        let text = fs::read(&copy.path).expect("it can be read");
+        let seen: Value = serde_json::from_slice(&text).expect("it is JSON");
+        assert_eq!(seen["saved_path"], Value::Null);
+        assert_eq!(seen["project"]["name"], "half an emoji");
+    }
+
+    #[test]
+    fn copies_from_before_odd_paths_still_open_and_ordinary_ones_look_the_same() {
+        let text =
+            r#"{"saved_path":"D:\\work\\a.bareclip","project":PROJECT,"parts_missing":false}"#;
+        let project = serde_json::to_string(&record("x").project).expect("it can be written");
+        let text = text.replace("PROJECT", &project);
+
+        let back: RecoveryRecord = serde_json::from_str(&text).expect("it can be read");
+
+        assert_eq!(back, record("x"));
+        assert_eq!(
+            serde_json::to_string(&back).expect("it can be written"),
+            text
+        );
     }
 
     #[test]

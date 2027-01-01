@@ -6,6 +6,7 @@ use std::{
 };
 
 use bareclip_core::{
+    canvas::{BLACK, Colour},
     project,
     splice::CutMode,
     time::{Ticks, format_timecode},
@@ -309,14 +310,17 @@ pub fn remove_many_warning(videos: usize, clips: usize) -> String {
     }
 }
 
-/// The warning shown before exporting a timeline with dead space on it.
-pub fn gap_warning(gaps: usize, total: Ticks) -> String {
+/// The warning shown before exporting a timeline with gaps on it, which show the background.
+pub fn gap_warning(gaps: usize, total: Ticks, background: Colour) -> String {
     let length = clip_length(total);
+    let picture = if background == BLACK {
+        "black picture"
+    } else {
+        "your background colour"
+    };
     match gaps {
-        1 => format!("1 gap of {length} will export as black picture and silence."),
-        count => {
-            format!("{count} gaps, {length} in total, will export as black picture and silence.")
-        }
+        1 => format!("1 gap of {length} will export as {picture} and silence."),
+        count => format!("{count} gaps, {length} in total, will export as {picture} and silence."),
     }
 }
 
@@ -558,10 +562,14 @@ fn full_export_summary(report: &FullReport) -> Vec<String> {
         ));
     }
     if report.black_frames > 0 {
-        lines.push(format!(
-            "Dead space written as {} black frames.",
-            report.black_frames
-        ));
+        lines.push(if report.background == BLACK {
+            format!("Gaps written as {} black frames.", report.black_frames)
+        } else {
+            format!(
+                "Gaps written as {} frames of the background colour.",
+                report.black_frames
+            )
+        });
     }
     lines
 }
@@ -596,8 +604,9 @@ fn fast_export_summary(report: &ExportReport) -> Vec<String> {
         _ => format!("All {} frames copied untouched.", report.copied_frames),
     });
     if report.black_frames > 0 {
+        // Gaps in another colour are never copied in, so these are always black.
         lines.push(format!(
-            "Dead space written as {} black frames.",
+            "Gaps written as {} black frames.",
             report.black_frames
         ));
     }
@@ -767,6 +776,7 @@ mod tests {
             direct_frames: 0,
             repeated_frames: 0,
             black_frames: 0,
+            background: BLACK,
             encoder: "gif".to_owned(),
             gpu: None,
             audio_tracks: 0,
@@ -1055,12 +1065,16 @@ mod tests {
     #[test]
     fn the_gap_warning_says_how_much_dead_space_there_is() {
         assert_eq!(
-            gap_warning(1, Ticks::from_seconds(2.5)),
+            gap_warning(1, Ticks::from_seconds(2.5), BLACK),
             "1 gap of 2.5s will export as black picture and silence."
         );
         assert_eq!(
-            gap_warning(3, Ticks::from_seconds(10.0)),
+            gap_warning(3, Ticks::from_seconds(10.0), BLACK),
             "3 gaps, 10s in total, will export as black picture and silence."
+        );
+        assert_eq!(
+            gap_warning(1, Ticks::from_seconds(2.5), [200, 30, 30]),
+            "1 gap of 2.5s will export as your background colour and silence."
         );
     }
 
@@ -1074,6 +1088,7 @@ mod tests {
             direct_frames: 300,
             repeated_frames: 0,
             black_frames: 60,
+            background: BLACK,
             encoder: "h264_nvenc".to_owned(),
             gpu: Some("NVIDIA GeForce RTX 3060".to_owned()),
             audio_tracks: 2,
@@ -1092,6 +1107,19 @@ mod tests {
         assert!(lines[1].contains("your NVIDIA GPU"), "{lines:?}");
         assert!(lines[2].contains("240 frames"), "{lines:?}");
         assert!(lines[3].contains("60 black frames"), "{lines:?}");
+    }
+
+    #[test]
+    fn gaps_drawn_in_another_colour_arent_called_black() {
+        let mut report = full_report();
+        report.background = [200, 30, 30];
+
+        let lines = export_summary(&ProjectReport::Full(report));
+
+        assert_eq!(
+            lines[3],
+            "Gaps written as 60 frames of the background colour."
+        );
     }
 
     #[test]

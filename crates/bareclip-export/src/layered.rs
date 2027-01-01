@@ -336,6 +336,7 @@ pub fn export_layered_as(
         direct_frames: 0,
         repeated_frames: 0,
         black_frames: 0,
+        background: request.background,
         encoder,
         gpu: None,
         audio_tracks: settings.sound_tracks.len(),
