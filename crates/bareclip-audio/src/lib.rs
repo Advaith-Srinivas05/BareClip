@@ -8,6 +8,9 @@ mod mix;
 mod output;
 mod record;
 mod stretch;
+#[cfg(test)]
+#[path = "../../test_folders.rs"]
+mod test_folders;
 
 pub use capture::{Level, Listening, Microphone, MicrophoneInput, microphones};
 pub use clock::{RecordingClock, SoundGap};

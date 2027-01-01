@@ -591,6 +591,7 @@ fn fixed_gain(sound: &ClipSound, begin: i64, finish: i64, rate: u32, length: Tic
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use std::{path::Path, process::Command, sync::OnceLock};
 
     use bareclip_core::sound::{FULL_VOLUME, LOUDEST};
@@ -599,8 +600,7 @@ mod tests {
 
     /// A two-second file holding a constant value, written exactly, so sums can be checked exactly.
     fn level_file(name: &str, tracks: &[f32]) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-audio-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-audio-tests");
         let path = folder.join(format!("{name}-{}.mkv", std::process::id()));
         let mut command = Command::new("ffmpeg");
         command.args(["-hide_banner", "-loglevel", "error", "-y"]);
@@ -910,8 +910,7 @@ mod tests {
 
     #[test]
     fn sound_at_another_rate_comes_out_at_the_mix_rate_and_the_right_length() {
-        let folder = std::env::temp_dir().join("bareclip-audio-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-audio-tests");
         let path = folder.join(format!("low-rate-{}.wav", std::process::id()));
         let status = Command::new("ffmpeg")
             .args([
@@ -1061,8 +1060,7 @@ mod tests {
     fn note_file() -> &'static Path {
         static FILE: OnceLock<PathBuf> = OnceLock::new();
         FILE.get_or_init(|| {
-            let folder = std::env::temp_dir().join("bareclip-audio-tests");
-            std::fs::create_dir_all(&folder).expect("the folder can be created");
+            let folder = test_folder("bareclip-audio-tests");
             let path = folder.join(format!("note-{}.mkv", std::process::id()));
             let status = Command::new("ffmpeg")
                 .args([
@@ -1186,7 +1184,7 @@ mod tests {
     #[test]
     fn starting_partway_through_a_fast_clip_reads_from_the_right_place_in_the_footage() {
         // Quarter level for its first second, then tenth level, by a file made of two.
-        let folder = std::env::temp_dir().join("bareclip-audio-tests");
+        let folder = test_folder("bareclip-audio-tests");
         let path = folder.join(format!("steps-{}.mkv", std::process::id()));
         let status = Command::new("ffmpeg")
             .args([
@@ -1267,8 +1265,7 @@ mod tests {
 
     /// Writes mono sound as a 48 kHz stereo WAV of 32-bit floats.
     fn wav_file(name: &str, mono: &[f32]) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-audio-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-audio-tests");
         let path = folder.join(format!("{name}-{}.wav", std::process::id()));
         let data_bytes = (mono.len() * CHANNELS * 4) as u32;
         let mut bytes = Vec::with_capacity(44 + data_bytes as usize);

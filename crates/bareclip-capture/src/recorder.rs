@@ -406,6 +406,7 @@ fn record(mut recorder: Recorder, control: &Control) -> Result<f64, MediaError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use rtrb::RingBuffer;
     use std::{path::PathBuf, sync::Mutex, time::Instant};
 
@@ -443,8 +444,7 @@ mod tests {
     }
 
     fn folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir()
-            .join("bareclip-screen-recording-tests")
+        let folder = test_folder("bareclip-screen-recording-tests")
             .join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).expect("the folder can be made");

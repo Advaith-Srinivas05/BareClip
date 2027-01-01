@@ -681,9 +681,15 @@ fn scaled_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use bareclip_core::effects::{ClipLook, Transition};
     use bareclip_core::picture_effects::EffectKind;
-    use std::{path::PathBuf, process::Command, sync::Arc, thread};
+    use std::{
+        path::{Path, PathBuf},
+        process::Command,
+        sync::{Arc, Mutex, PoisonError},
+        thread,
+    };
 
     use bareclip_core::{
         placement::{Placement, WHOLE},
@@ -813,11 +819,13 @@ mod tests {
         assert_eq!((rect.width, rect.height), (320.0, 180.0));
     }
 
-    /// A colourful moving picture, with enough detail for a wrong place or colour to show.
-    fn detailed_clip(name: &str, pattern: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
-        let path = folder.join(format!("layers-{name}-{}.mp4", std::process::id()));
+    /// A colourful moving picture, with enough detail for a wrong place or colour to show. Each
+    /// pattern is made once, by whichever test wants it first.
+    fn detailed_clip(pattern: &str) -> PathBuf {
+        static MAKING: Mutex<()> = Mutex::new(());
+        let _making = MAKING.lock().unwrap_or_else(PoisonError::into_inner);
+        let folder = test_folder("bareclip-app-tests");
+        let path = folder.join(format!("layers-{pattern}-{}.mp4", std::process::id()));
         if path.exists() {
             return path;
         }
@@ -953,6 +961,38 @@ mod tests {
         compositor.read_display().expect("it reads back")
     }
 
+    /// One moment of an exported video, shown the way the window would show it. The video is
+    /// removed, since nothing else needs it.
+    fn shown_by_the_export(
+        output: &Path,
+        at: Ticks,
+        canvas: (u32, u32),
+        compositor: &mut Compositor,
+    ) -> Vec<u8> {
+        let mut reader = bareclip_media::PictureReader::open(output).expect("the export opens");
+        reader.seek(at).expect("it seeks");
+        let exported = loop {
+            let picture = reader
+                .next_picture()
+                .expect("it decodes")
+                .expect("the moment is in the video");
+            if picture.time() >= at {
+                break picture;
+            }
+        };
+        // Windows won't remove a file that is open.
+        drop(reader);
+        std::fs::remove_file(output).expect("nothing holds on to it");
+        let layer = Layer {
+            picture: exported.view().into(),
+            rect: bareclip_render::fit_inside(exported.size(), canvas),
+            opacity: 1.0,
+            look: bareclip_render::PictureLook::PLAIN,
+        };
+        compositor.draw_for_display(&[layer]).expect("it draws");
+        compositor.read_display().expect("it reads back")
+    }
+
     /// What playing real recordings fast looks like, against a real clock. Run with
     /// `$env:BARECLIP_LAYER_FILES = 'a.mp4'; ./scripts/cargo.ps1 test --release -p bareclip-app fast_playback_on_real_recordings '--' --ignored --nocapture`
     #[test]
@@ -1044,7 +1084,7 @@ mod tests {
 
     #[test]
     fn a_faster_clip_looks_the_same_in_the_preview_and_the_export() {
-        let path = detailed_clip("at-speed", "testsrc2");
+        let path = detailed_clip("testsrc2");
         let info = probe(&path).expect("the video can be read");
         let infos = vec![info.clone()];
         let mut tracks = Tracks::default();
@@ -1066,10 +1106,8 @@ mod tests {
         let at = seconds(1.0);
         let previewed = drawn_by_the_preview(&tracks, &infos, at, &mut compositor);
 
-        let output = std::env::temp_dir().join(format!(
-            "bareclip-app-tests/layers-speed-matches-{}.mp4",
-            std::process::id()
-        ));
+        let output = test_folder("bareclip-app-tests")
+            .join(format!("layers-speed-matches-{}.mp4", std::process::id()));
         let stretches = tracks
             .stretches(canvas, &size_of)
             .into_iter()
@@ -1110,25 +1148,7 @@ mod tests {
         )
         .expect("the export succeeds");
 
-        let mut reader = bareclip_media::PictureReader::open(&output).expect("the export opens");
-        reader.seek(at).expect("it seeks");
-        let exported = loop {
-            let picture = reader
-                .next_picture()
-                .expect("it decodes")
-                .expect("the moment is in the video");
-            if picture.time() >= at {
-                break picture;
-            }
-        };
-        let layer = Layer {
-            picture: exported.view().into(),
-            rect: bareclip_render::fit_inside(exported.size(), canvas),
-            opacity: 1.0,
-            look: bareclip_render::PictureLook::PLAIN,
-        };
-        compositor.draw_for_display(&[layer]).expect("it draws");
-        let shown = compositor.read_display().expect("it reads back");
+        let shown = shown_by_the_export(&output, at, canvas, &mut compositor);
 
         let difference = average_difference(&previewed, &shown);
         assert!(
@@ -1143,13 +1163,12 @@ mod tests {
             average_difference(&previewed, &elsewhere) > difference + 1.0,
             "the speed made no difference to the picture"
         );
-        let _ = std::fs::remove_file(&output);
     }
 
     #[test]
     fn a_see_through_image_looks_the_same_in_the_preview_and_the_export() {
-        let video = detailed_clip("under-image", "testsrc2");
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
+        let video = detailed_clip("testsrc2");
+        let folder = test_folder("bareclip-app-tests");
         let image = folder.join(format!("layers-image-{}.png", std::process::id()));
         let status = std::process::Command::new("ffmpeg")
             .args([
@@ -1247,25 +1266,7 @@ mod tests {
         )
         .expect("the export succeeds");
 
-        let mut reader = bareclip_media::PictureReader::open(&output).expect("the export opens");
-        reader.seek(at).expect("it seeks");
-        let exported = loop {
-            let picture = reader
-                .next_picture()
-                .expect("it decodes")
-                .expect("the moment is in the video");
-            if picture.time() >= at {
-                break picture;
-            }
-        };
-        let layer = Layer {
-            picture: exported.view().into(),
-            rect: bareclip_render::fit_inside(exported.size(), canvas),
-            opacity: 1.0,
-            look: bareclip_render::PictureLook::PLAIN,
-        };
-        compositor.draw_for_display(&[layer]).expect("it draws");
-        let shown = compositor.read_display().expect("it reads back");
+        let shown = shown_by_the_export(&output, at, canvas, &mut compositor);
 
         let difference = average_difference(&previewed, &shown);
         assert!(
@@ -1280,15 +1281,11 @@ mod tests {
             average_difference(&previewed, &plain) > difference + 2.0,
             "the image made no difference"
         );
-        let _ = std::fs::remove_file(&output);
     }
 
     #[test]
     fn the_preview_and_the_export_show_the_same_picture() {
-        let paths = [
-            detailed_clip("below", "testsrc2"),
-            detailed_clip("above", "testsrc"),
-        ];
+        let paths = [detailed_clip("testsrc2"), detailed_clip("testsrc")];
         let infos: Vec<MediaInfo> = paths
             .iter()
             .map(|path| probe(path).expect("the video can be read"))
@@ -1328,10 +1325,8 @@ mod tests {
         let at = seconds(1.0);
         let previewed = drawn_by_the_preview(&tracks, &infos, at, &mut compositor);
 
-        let output = std::env::temp_dir().join(format!(
-            "bareclip-app-tests/layers-matches-{}.mp4",
-            std::process::id()
-        ));
+        let output = test_folder("bareclip-app-tests")
+            .join(format!("layers-matches-{}.mp4", std::process::id()));
         let stretches = tracks
             .stretches(canvas, &size_of)
             .into_iter()
@@ -1372,26 +1367,7 @@ mod tests {
         )
         .expect("the export succeeds");
 
-        // The exported frame, shown the way the window would show it.
-        let mut reader = bareclip_media::PictureReader::open(&output).expect("the export opens");
-        reader.seek(at).expect("it seeks");
-        let exported = loop {
-            let picture = reader
-                .next_picture()
-                .expect("it decodes")
-                .expect("the moment is in the video");
-            if picture.time() >= at {
-                break picture;
-            }
-        };
-        let layer = Layer {
-            picture: exported.view().into(),
-            rect: bareclip_render::fit_inside(exported.size(), canvas),
-            opacity: 1.0,
-            look: bareclip_render::PictureLook::PLAIN,
-        };
-        compositor.draw_for_display(&[layer]).expect("it draws");
-        let shown = compositor.read_display().expect("it reads back");
+        let shown = shown_by_the_export(&output, at, canvas, &mut compositor);
 
         let difference = average_difference(&previewed, &shown);
         assert!(
@@ -1416,12 +1392,11 @@ mod tests {
         );
         let elsewhere = drawn_by_the_preview(&moved, &infos, at, &mut compositor);
         assert!(average_difference(&elsewhere, &shown) > difference * 3.0);
-        let _ = std::fs::remove_file(&output);
     }
 
     #[test]
     fn a_title_looks_the_same_in_the_preview_and_the_export() {
-        let path = detailed_clip("under-title", "testsrc2");
+        let path = detailed_clip("testsrc2");
         let infos = vec![probe(&path).expect("the video can be read")];
         let source = TimeRange {
             start: Ticks(0),
@@ -1466,10 +1441,8 @@ mod tests {
         let previewed =
             drawn_by_the_preview_with_titles(&tracks, &infos, &titles, None, at, &mut compositor);
 
-        let output = std::env::temp_dir().join(format!(
-            "bareclip-app-tests/title-matches-{}.mp4",
-            std::process::id()
-        ));
+        let output = test_folder("bareclip-app-tests")
+            .join(format!("title-matches-{}.mp4", std::process::id()));
         let size_of = |id: MediaId| {
             if id == media {
                 Some(size)
@@ -1521,25 +1494,7 @@ mod tests {
         )
         .expect("the export succeeds");
 
-        let mut reader = bareclip_media::PictureReader::open(&output).expect("the export opens");
-        reader.seek(at).expect("it seeks");
-        let exported = loop {
-            let picture = reader
-                .next_picture()
-                .expect("it decodes")
-                .expect("the moment is in the video");
-            if picture.time() >= at {
-                break picture;
-            }
-        };
-        let layer = Layer {
-            picture: exported.view().into(),
-            rect: bareclip_render::fit_inside(exported.size(), canvas),
-            opacity: 1.0,
-            look: bareclip_render::PictureLook::PLAIN,
-        };
-        compositor.draw_for_display(&[layer]).expect("it draws");
-        let shown = compositor.read_display().expect("it reads back");
+        let shown = shown_by_the_export(&output, at, canvas, &mut compositor);
 
         let difference = average_difference(&previewed, &shown);
         assert!(
@@ -1552,7 +1507,6 @@ mod tests {
             average_difference(&plain, &shown) > difference * 3.0,
             "the title made too little difference to tell"
         );
-        let _ = std::fs::remove_file(&output);
     }
 
     /// Exports a video with a title on it, and reads back one moment of the finished file.
@@ -1576,7 +1530,7 @@ mod tests {
         name: &str,
         at_seconds: f64,
     ) -> f64 {
-        let path = detailed_clip(&format!("under-moving-{name}"), "testsrc2");
+        let path = detailed_clip("testsrc2");
         let infos = vec![probe(&path).expect("the video can be read")];
         let source = TimeRange {
             start: Ticks(0),
@@ -1608,10 +1562,8 @@ mod tests {
             at,
             &mut compositor,
         );
-        let output = std::env::temp_dir().join(format!(
-            "bareclip-app-tests/moving-title-{name}-{}.mp4",
-            std::process::id()
-        ));
+        let output = test_folder("bareclip-app-tests")
+            .join(format!("moving-title-{name}-{}.mp4", std::process::id()));
         let size_of = |id: MediaId| {
             if id == media {
                 Some(size)
@@ -1662,26 +1614,7 @@ mod tests {
             &|_| {},
         )
         .expect("the export succeeds");
-        let mut reader = bareclip_media::PictureReader::open(&output).expect("the export opens");
-        reader.seek(at).expect("it seeks");
-        let exported = loop {
-            let picture = reader
-                .next_picture()
-                .expect("it decodes")
-                .expect("the moment is in the video");
-            if picture.time() >= at {
-                break picture;
-            }
-        };
-        let layer = Layer {
-            picture: exported.view().into(),
-            rect: bareclip_render::fit_inside(exported.size(), canvas),
-            opacity: 1.0,
-            look: bareclip_render::PictureLook::PLAIN,
-        };
-        compositor.draw_for_display(&[layer]).expect("it draws");
-        let shown = compositor.read_display().expect("it reads back");
-        let _ = std::fs::remove_file(&output);
+        let shown = shown_by_the_export(&output, at, canvas, &mut compositor);
         average_difference(&previewed, &shown)
     }
 
@@ -1771,8 +1704,8 @@ mod tests {
         at_seconds: f64,
         look: ClipLook,
     ) -> f64 {
-        let first = detailed_clip(&format!("join-first-{name}"), "testsrc2");
-        let second = detailed_clip(&format!("join-second-{name}"), "rgbtestsrc");
+        let first = detailed_clip("testsrc2");
+        let second = detailed_clip("rgbtestsrc");
         let infos = vec![
             probe(&first).expect("the video can be read"),
             probe(&second).expect("the video can be read"),
@@ -1797,10 +1730,8 @@ mod tests {
         let mut compositor = compositor_of(canvas).expect("the GPU opens");
         let at = seconds(at_seconds);
         let previewed = drawn_by_the_preview(&tracks, &infos, at, &mut compositor);
-        let output = std::env::temp_dir().join(format!(
-            "bareclip-app-tests/joined-{name}-{}.mp4",
-            std::process::id()
-        ));
+        let output = test_folder("bareclip-app-tests")
+            .join(format!("joined-{name}-{}.mp4", std::process::id()));
         let size_of = |_: MediaId| Some(canvas);
         let stretches = tracks
             .stretches(canvas, &size_of)
@@ -1851,26 +1782,7 @@ mod tests {
             &|_| {},
         )
         .expect("the export succeeds");
-        let mut reader = bareclip_media::PictureReader::open(&output).expect("the export opens");
-        reader.seek(at).expect("it seeks");
-        let exported = loop {
-            let picture = reader
-                .next_picture()
-                .expect("it decodes")
-                .expect("the moment is in the video");
-            if picture.time() >= at {
-                break picture;
-            }
-        };
-        let layer = Layer {
-            picture: exported.view().into(),
-            rect: bareclip_render::fit_inside(exported.size(), canvas),
-            opacity: 1.0,
-            look: bareclip_render::PictureLook::PLAIN,
-        };
-        compositor.draw_for_display(&[layer]).expect("it draws");
-        let shown = compositor.read_display().expect("it reads back");
-        let _ = std::fs::remove_file(&output);
+        let shown = shown_by_the_export(&output, at, canvas, &mut compositor);
         average_difference(&previewed, &shown)
     }
 
@@ -1932,7 +1844,7 @@ mod tests {
 
     #[test]
     fn colours_dont_jump_between_a_plain_preview_and_a_layered_one() {
-        let path = detailed_clip("colours", "testsrc2");
+        let path = detailed_clip("testsrc2");
         let size = (640, 360);
         let Some(mut compositor) = compositor_of(size) else {
             return;
@@ -1970,7 +1882,7 @@ mod tests {
 
     #[test]
     fn a_picture_for_the_gpu_is_tightly_packed_and_labelled() {
-        let path = detailed_clip("packed", "testsrc2");
+        let path = detailed_clip("testsrc2");
         let mut preview = bareclip_media::VideoPreview::open(&path, 320, 180)
             .expect("the video opens")
             .with_planes();
@@ -2430,7 +2342,8 @@ mod tests {
             report.frames
         );
         assert_eq!(pictures, report.frames);
-        let _ = std::fs::remove_file(&output);
+        drop(reader);
+        std::fs::remove_file(&output).expect("nothing holds on to it");
     }
 
     fn real_files() -> Option<Vec<PathBuf>> {

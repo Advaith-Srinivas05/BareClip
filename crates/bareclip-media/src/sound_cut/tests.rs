@@ -1,10 +1,9 @@
 use super::*;
+use crate::test_folders::test_folder;
 use std::{path::PathBuf, process::Command};
 
 fn folder() -> PathBuf {
-    let folder = std::env::temp_dir()
-        .join("bareclip-sound-cut-tests")
-        .join(std::process::id().to_string());
+    let folder = test_folder("bareclip-sound-cut-tests").join(std::process::id().to_string());
     std::fs::create_dir_all(&folder).unwrap();
     folder
 }
@@ -433,18 +432,25 @@ fn uncompressed_sound_in_matroska_stays_in_time() {
         assert_eq!(how, SoundCut::Packets, "{kind}");
         let long = length(&cut);
         assert!((long - 50.0).abs() < 0.06, "{kind}: {long} s");
+        for file in [original, cut] {
+            std::fs::remove_file(file).expect("nothing holds on to it");
+        }
     }
 }
 
 #[test]
 fn an_avi_trimmed_into_an_mka_can_be_trimmed_again() {
-    let (once, how) = cut_to(&minute("long.avi"), "once.mka", 1.0, 59.0);
+    let original = minute("long.avi");
+    let (once, how) = cut_to(&original, "once.mka", 1.0, 59.0);
     assert_eq!(how, SoundCut::Exact);
     let long = length(&once);
     assert!((long - 58.0).abs() < 0.01, "{long} s");
     let (twice, _) = cut_to(&once, "twice.mka", 4.0, 54.0);
     let long = length(&twice);
     assert!((long - 50.0).abs() < 0.06, "{long} s");
+    for file in [original, once, twice] {
+        std::fs::remove_file(file).expect("nothing holds on to it");
+    }
 }
 
 /// What is heard on each track, from the file's zero, as 16-bit stereo at 48 kHz.

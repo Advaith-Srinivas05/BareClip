@@ -20,6 +20,7 @@ $EditTypes = 'mp4', 'mkv', 'mov', 'webm', 'avi', 'm4v', 'wmv', 'flv', '3gp', 'mt
 $PlayerVideo = 'mp4', 'mkv', 'mov', 'webm', 'avi', 'm4v', 'wmv', 'flv', '3gp', 'mts', 'm2ts'
 $PlayerAudio = 'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg', 'opus', 'wma', 'aiff', 'mka'
 
+& (Join-Path $PSScriptRoot 'assert-not-installed.ps1')
 if (Test-Path $InstallDir) { throw "$InstallDir already exists, so this test will not touch it." }
 if (Test-Path $Desktop) { throw "$Desktop already exists, so this test will not touch it." }
 
@@ -66,7 +67,7 @@ try {
     foreach ($File in 'bareclip.exe', 'avcodec-63.dll', 'avformat-63.dll', 'avutil-61.dll', 'swresample-7.dll', 'swscale-10.dll') {
         Assert-That (Test-Path (Join-Path $InstallDir $File)) "$File is installed"
     }
-    foreach ($File in 'BareClip-MIT.txt', 'THIRD-PARTY-NOTICES.txt', 'RUST-LIBRARIES.txt', 'FFMPEG-LIBRARIES.txt', 'FFmpeg-LGPL-3.0.txt', 'GPL-3.0.txt', 'HankenGrotesk-OFL.txt', 'Lucide-ISC.txt') {
+    foreach ($File in 'BareClip-MIT.txt', 'THIRD-PARTY-NOTICES.txt', 'RUST-LIBRARIES.txt', 'FFMPEG-LIBRARIES.txt', 'FFmpeg-LGPL-3.0.txt', 'GPL-3.0.txt', 'HankenGrotesk-OFL.txt', 'TitleFonts-OFL.txt', 'Lucide-ISC.txt') {
         Assert-That (Test-Path (Join-Path $InstallDir "licenses\$File")) "the licence $File is installed"
     }
     Assert-That (Test-Path $Shortcut) 'the Start menu shortcut exists'

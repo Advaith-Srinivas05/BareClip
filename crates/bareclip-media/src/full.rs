@@ -984,6 +984,7 @@ impl Drop for VideoWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
 
     #[test]
     fn hardware_is_tried_before_software_for_whole_videos() {
@@ -1063,8 +1064,7 @@ mod tests {
 
     #[test]
     fn a_growing_video_can_be_read_before_it_is_finished_and_after() {
-        let folder = std::env::temp_dir().join("bareclip-growing-video");
-        std::fs::create_dir_all(&folder).expect("the folder can be made");
+        let folder = test_folder("bareclip-growing-video");
         let settings = VideoSettings {
             sound_tracks: vec![SoundLabel {
                 title: Some("PC sound".to_owned()),

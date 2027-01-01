@@ -885,6 +885,20 @@ mod tests {
     }
 
     #[test]
+    fn the_installer_test_checks_every_licence_installed() {
+        let test = include_str!("../../../scripts/test-msi.ps1");
+        let licences: Vec<&str> = installer_component("Licenses")
+            .split("<File ")
+            .skip(1)
+            .filter_map(|file| file.split("Name=\"").nth(1)?.split('"').next())
+            .collect();
+        assert!(licences.len() >= 9, "{licences:?}");
+        for licence in licences {
+            assert!(test.contains(&format!("'{licence}'")), "{licence}");
+        }
+    }
+
+    #[test]
     fn every_edit_with_bareclip_entry_is_inside_its_component() {
         let edit_with = installer_component("EditWith");
         for extension in VIDEO_EXTENSIONS.iter().chain(&AUDIO_EXTENSIONS) {

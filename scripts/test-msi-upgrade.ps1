@@ -8,6 +8,7 @@ $Log = Join-Path $env:TEMP 'bareclip-msi-upgrade.log'
 $Work = Join-Path $Root 'target\msi\upgrade'
 $UpgradeCode = '{6F2B7C1E-3A94-4D58-9E21-7C0D5A8B4F13}'
 
+& (Join-Path $PSScriptRoot 'assert-not-installed.ps1')
 if (Test-Path $InstallDir) { throw "$InstallDir already exists, so this test will not touch it." }
 
 function Assert-That([bool]$Condition, [string]$Message) {

@@ -19,6 +19,9 @@ mod sound_cut;
 mod still;
 mod strip;
 mod tags;
+#[cfg(test)]
+#[path = "../../test_folders.rs"]
+mod test_folders;
 mod turn;
 
 pub use details::{

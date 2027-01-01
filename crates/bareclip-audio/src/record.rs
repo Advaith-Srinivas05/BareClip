@@ -205,6 +205,7 @@ fn write(file: &mut SoundFile, samples: &[f32], control: &Control) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use rtrb::{Producer, RingBuffer};
     use std::{
         fs,
@@ -214,9 +215,8 @@ mod tests {
     };
 
     fn folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir()
-            .join("bareclip-record-tests")
-            .join(format!("{name}-{}", std::process::id()));
+        let folder =
+            test_folder("bareclip-record-tests").join(format!("{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).expect("the folder can be made");
         folder

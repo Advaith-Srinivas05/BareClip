@@ -14,6 +14,9 @@ pub mod sound;
 pub mod speed;
 pub mod splice;
 pub mod srt;
+#[cfg(test)]
+#[path = "../../test_folders.rs"]
+mod test_folders;
 pub mod time;
 pub mod timeline;
 pub mod title;

@@ -264,6 +264,7 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use crate::tracks::TrackTarget;
 
     const VIDEO: MediaId = MediaId(7);
@@ -296,9 +297,8 @@ mod tests {
     }
 
     fn temporary_folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir()
-            .join("bareclip-core-tests")
-            .join(format!("{name}-{}", std::process::id()));
+        let folder =
+            test_folder("bareclip-core-tests").join(format!("{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).expect("the folder can be created");
         folder
@@ -639,6 +639,7 @@ mod tests {
 
         assert_eq!(fs::read(&path).expect("it can be read"), b"second");
         assert_eq!(fs::read_dir(&folder).expect("it can be listed").count(), 1);
+        fs::remove_dir_all(&folder).expect("nothing holds on to it");
     }
 
     #[cfg(windows)]
@@ -661,6 +662,7 @@ mod tests {
         drop(held);
         assert_eq!(fs::read(&path).expect("it can be read"), b"old");
         assert_eq!(fs::read_dir(&folder).expect("it can be listed").count(), 1);
+        fs::remove_dir_all(&folder).expect("nothing holds on to it");
     }
 
     #[test]
@@ -691,6 +693,7 @@ mod tests {
             "one write, not a mix"
         );
         assert_eq!(fs::read_dir(&folder).expect("it can be listed").count(), 1);
+        fs::remove_dir_all(&folder).expect("nothing holds on to it");
     }
 
     #[test]
@@ -700,5 +703,6 @@ mod tests {
         let result = ProjectFile::read(&folder.join("nothing.bareclip"));
 
         assert!(matches!(result, Err(ProjectError::Io(_))));
+        fs::remove_dir_all(&folder).expect("nothing holds on to it");
     }
 }

@@ -457,6 +457,7 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use std::{path::PathBuf, process::Command, sync::OnceLock};
 
     use bareclip_media::probe;
@@ -507,8 +508,7 @@ mod tests {
     fn test_clip() -> &'static Path {
         static CLIP: OnceLock<PathBuf> = OnceLock::new();
         CLIP.get_or_init(|| {
-            let folder = std::env::temp_dir().join("bareclip-app-tests");
-            std::fs::create_dir_all(&folder).expect("the folder can be created");
+            let folder = test_folder("bareclip-app-tests");
             let path = folder.join(format!("player-{}.mp4", std::process::id()));
             let status = Command::new("ffmpeg")
                 .args([
@@ -585,8 +585,7 @@ mod tests {
     fn first_picture_size(sharp: bool) -> (u32, u32) {
         static CLIP: OnceLock<PathBuf> = OnceLock::new();
         let path = CLIP.get_or_init(|| {
-            let folder = std::env::temp_dir().join("bareclip-app-tests");
-            std::fs::create_dir_all(&folder).expect("the folder can be created");
+            let folder = test_folder("bareclip-app-tests");
             let path = folder.join(format!("player-big-{}.mp4", std::process::id()));
             let status = Command::new("ffmpeg")
                 .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])

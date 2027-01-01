@@ -14,9 +14,8 @@ $InstallDir = Join-Path $env:ProgramW6432 'BareClip'
 $StartMenu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\BareClip.lnk'
 $Desktop = Join-Path $env:PUBLIC 'Desktop\BareClip.lnk'
 
+& (Join-Path $PSScriptRoot 'assert-not-installed.ps1')
 if (Test-Path $InstallDir) { throw "$InstallDir already exists, so this test will not touch it." }
-if (Test-Path 'HKCU:\Software\BareClip') { throw 'BareClip is installed for this user, so this test will not touch it.' }
-if (Test-Path 'HKLM:\Software\BareClip') { throw 'BareClip is installed for everyone, so this test will not touch it.' }
 
 function Assert-That([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw "FAILED: $Message" }

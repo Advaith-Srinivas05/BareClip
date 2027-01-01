@@ -236,6 +236,7 @@ impl Drop for SoundEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use std::process::Command as Process;
 
     use bareclip_core::{sound::ClipSound, timeline::TimeRange};
@@ -250,8 +251,7 @@ mod tests {
     fn level_file() -> std::path::PathBuf {
         static FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         FILE.get_or_init(|| {
-            let folder = std::env::temp_dir().join("bareclip-audio-tests");
-            std::fs::create_dir_all(&folder).expect("the folder can be created");
+            let folder = test_folder("bareclip-audio-tests");
             let path = folder.join(format!("engine-{}.wav", std::process::id()));
             let status = Process::new("ffmpeg")
                 .args([

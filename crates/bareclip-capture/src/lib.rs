@@ -6,6 +6,9 @@ mod camera;
 mod recorder;
 mod screen;
 mod sources;
+#[cfg(test)]
+#[path = "../../test_folders.rs"]
+mod test_folders;
 
 pub use app_sound::AppSound;
 pub use camera::{Camera, CameraCapture, CameraMode, CameraState, CameraView, cameras};

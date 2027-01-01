@@ -617,6 +617,7 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use std::{
         path::{Path, PathBuf},
         process::Command,
@@ -632,8 +633,7 @@ mod tests {
     use bareclip_media::probe;
 
     fn make_clip(name: &str, first_number: u32) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let path = folder.join(format!("{name}-{}.mp4", std::process::id()));
         let status = Command::new("ffmpeg")
             .args([

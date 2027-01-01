@@ -114,12 +114,12 @@ pub fn write_png(path: &Path, picture: &FullPicture) -> Result<(), MediaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use std::process::Command;
 
     /// A 2 second 320x180 video at 30 fps whose frames count up in binary across it.
     fn numbered_video() -> std::path::PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-picture-tests");
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = test_folder("bareclip-picture-tests");
         let path = folder.join(format!("numbered-{}.mp4", std::process::id()));
         let status = Command::new("ffmpeg")
             .args([
@@ -158,9 +158,8 @@ mod tests {
 
     #[test]
     fn a_picture_is_written_under_another_name_and_then_put_in_its_place() {
-        let folder = std::env::temp_dir()
-            .join("bareclip-picture-tests")
-            .join(format!("whole-{}", std::process::id()));
+        let folder =
+            test_folder("bareclip-picture-tests").join(format!("whole-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let picture = FullPicture {

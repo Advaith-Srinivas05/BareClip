@@ -22,5 +22,5 @@ if ($Watchexec) {
 
 Set-Location $Root
 & $Watchexec --restart --watch crates --watch assets --watch Cargo.toml `
-    --exts rs,toml,png,ttf,json --shell none -- cargo run -p bareclip-app
+    --exts rs,wgsl,toml,png,ico,ttf,json,txt --shell none -- cargo run -p bareclip-app
 exit $LASTEXITCODE

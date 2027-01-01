@@ -28,9 +28,12 @@ const LOCK_EXTENSION: &str = "lock";
 const RECORDING_FOLDER: &str = "recording";
 const RECORDING_EXTENSION: &str = "recording";
 
+/// Names the folder the app's own is in, which Windows sets.
+pub const APP_FOLDER_VARIABLE: &str = "LOCALAPPDATA";
+
 /// Where the app keeps its files, or `None` if Windows doesn't say.
 pub fn app_folder() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|folder| PathBuf::from(folder).join("BareClip"))
+    std::env::var_os(APP_FOLDER_VARIABLE).map(|folder| PathBuf::from(folder).join("BareClip"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -880,15 +883,15 @@ pub fn cut_short_recordings(app_folder: &Path) -> Vec<CutShort> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
     use std::{
         process::{Command, Stdio},
         time::Instant,
     };
 
     fn temporary_folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir()
-            .join("bareclip-storage-tests")
-            .join(format!("{name}-{}", std::process::id()));
+        let folder =
+            test_folder("bareclip-storage-tests").join(format!("{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).expect("the folder can be created");
         folder

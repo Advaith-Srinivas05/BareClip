@@ -16,6 +16,9 @@ mod preview;
 mod screen_camera;
 mod stage;
 mod storage;
+#[cfg(test)]
+#[path = "../../test_folders.rs"]
+mod test_folders;
 mod text;
 mod theme;
 mod timeline;
@@ -485,6 +488,7 @@ impl eframe::App for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
 
     #[test]
     fn window_icon_is_a_valid_image() {
@@ -595,7 +599,7 @@ mod tests {
         fonts::install(&ctx);
         theme::install(&ctx);
         let folder =
-            std::env::temp_dir().join(format!("bareclip-shell-trim-tests-{}", std::process::id()));
+            test_folder("bareclip-shell-tests").join(format!("trim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let [first, second] = ["first.mp4", "second.mp4"].map(|name| {
@@ -643,7 +647,7 @@ mod tests {
         fonts::install(&ctx);
         theme::install(&ctx);
         let id = std::process::id();
-        let folder = std::env::temp_dir().join(format!("bareclip-shell-close-tests-{id}"));
+        let folder = test_folder("bareclip-shell-tests").join(format!("close-{id}"));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let video = folder.join("clip.mp4");
@@ -711,7 +715,7 @@ mod tests {
         fonts::install(&ctx);
         theme::install(&ctx);
         let id = std::process::id();
-        let folder = std::env::temp_dir().join(format!("bareclip-shell-tests-{id}"));
+        let folder = test_folder("bareclip-shell-tests").join(format!("player-{id}"));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let video = folder.join("clip.mp4");

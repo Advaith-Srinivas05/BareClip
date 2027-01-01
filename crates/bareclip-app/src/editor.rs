@@ -7248,14 +7248,14 @@ mod tests {
     use bareclip_core::effects::{Filter, TRANSITION_GROUPS, Transition, TransitionKind};
 
     use super::*;
+    use crate::test_folders::test_folder;
     use bareclip_core::placement::{Placement, WHOLE};
     use bareclip_core::speed::Speed;
     use bareclip_core::title::TitleSpot;
     use std::{process::Command, sync::OnceLock, time::Instant};
 
     fn make_clip(name: &str, size: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let path = folder.join(format!("{name}-{}.mp4", std::process::id()));
         let status = Command::new("ffmpeg")
             .args([
@@ -7293,8 +7293,7 @@ mod tests {
 
     /// A short clip at a steady rate.
     fn clip_at_rate(name: &str, rate: u32) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let path = folder.join(format!("{name}-{}.mp4", std::process::id()));
         let status = Command::new("ffmpeg")
             .args([
@@ -7317,8 +7316,7 @@ mod tests {
 
     /// A short clip whose frames keep changing pace, like real screen recordings.
     fn uneven_clip(name: &str, rate: u32) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let path = folder.join(format!("{name}-{}.mp4", std::process::id()));
         let frame = 1.0 / f64::from(rate);
         let status = Command::new("ffmpeg")
@@ -7355,8 +7353,7 @@ mod tests {
     fn clip_with_sound() -> PathBuf {
         static CLIP: OnceLock<PathBuf> = OnceLock::new();
         CLIP.get_or_init(|| {
-            let folder = std::env::temp_dir().join("bareclip-app-tests");
-            std::fs::create_dir_all(&folder).expect("the folder can be created");
+            let folder = test_folder("bareclip-app-tests");
             let path = folder.join(format!("editor-sound-{}.mp4", std::process::id()));
             let status = Command::new("ffmpeg")
                 .args([
@@ -12767,8 +12764,7 @@ mod tests {
     #[test]
     fn a_removed_video_can_be_deleted_straight_away() {
         let ctx = context();
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder exists");
+        let folder = test_folder("bareclip-app-tests");
         let copy = folder.join(format!("removed-{}.mp4", std::process::id()));
         std::fs::copy(test_clip(), &copy).expect("the video copies");
         let mut editor = with_videos(&ctx, &[&copy]);
@@ -13850,9 +13846,8 @@ mod tests {
     }
 
     fn project_folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir()
-            .join("bareclip-project-tests")
-            .join(format!("{name}-{}", std::process::id()));
+        let folder =
+            test_folder("bareclip-project-tests").join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).expect("the folder can be created");
         folder
@@ -16360,7 +16355,7 @@ mod tests {
     /// Exports by copying, and checks that the window promised what came out.
     fn check_promise(editor: &Editor, name: &str, frames: usize) {
         let promise = editor.plan_description().expect("the frames are read");
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
+        let folder = test_folder("bareclip-app-tests");
         let output = folder.join(format!("{name}-{}.mkv", std::process::id()));
         let request = ExportRequest {
             output: output.clone(),
@@ -16397,8 +16392,7 @@ mod tests {
     #[test]
     fn the_dialog_knows_when_exact_cuts_are_not_to_be_had() {
         let ctx = context();
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let old = folder.join(format!("editor-mpeg4-{}.mp4", std::process::id()));
         let made = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
@@ -16502,8 +16496,7 @@ mod tests {
     fn song_file() -> &'static Path {
         static FILE: OnceLock<PathBuf> = OnceLock::new();
         FILE.get_or_init(|| {
-            let folder = std::env::temp_dir().join("bareclip-app-tests");
-            std::fs::create_dir_all(&folder).expect("the folder can be created");
+            let folder = test_folder("bareclip-app-tests");
             let path = folder.join(format!("song-{}.wav", std::process::id()));
             let status = Command::new("ffmpeg")
                 .args([
@@ -16533,7 +16526,8 @@ mod tests {
     }
 
     fn output_called(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("bareclip-{name}-{}.mp4", std::process::id()));
+        let path = test_folder("bareclip-app-tests")
+            .join(format!("out-{name}-{}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
     }
@@ -16777,8 +16771,7 @@ mod tests {
 
     /// An image of a given size and colour, made once for each name.
     fn image_file(name: &str, size: &str, colour: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let path = folder.join(format!("{name}-{}.png", std::process::id()));
         if !path.exists() {
             let status = Command::new("ffmpeg")
@@ -17317,8 +17310,7 @@ mod tests {
     #[test]
     fn an_image_clip_survives_saving_and_opening() {
         let ctx = context();
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let path = folder.join(format!("image-project-{}.bareclip", std::process::id()));
         let image = image_file("saved", "64x36", "white");
         let mut editor = with_videos(&ctx, &[&image]);
@@ -17444,7 +17436,9 @@ mod tests {
         let bytes = std::fs::read(&output).expect("it can be read");
         let loops = bytes.windows(11).any(|part| part == b"NETSCAPE2.0");
         assert!(loops, "it says to loop");
-        let _ = std::fs::remove_file(&output);
+        // Windows won't remove a file that is open.
+        drop(reader);
+        std::fs::remove_file(&output).expect("nothing holds on to it");
     }
 
     #[test]
@@ -19396,7 +19390,9 @@ mod tests {
             "the title shows, at {}",
             view.y[middle]
         );
-        let _ = std::fs::remove_file(&output);
+        // Windows won't remove a file that is open.
+        drop(reader);
+        std::fs::remove_file(&output).expect("nothing holds on to it");
     }
 
     #[test]
@@ -19416,8 +19412,7 @@ mod tests {
     // Captions.
 
     fn subtitle_file(name: &str, contents: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let path = folder.join(format!("{name}-{}.srt", std::process::id()));
         std::fs::write(&path, contents).expect("it can be written");
         path
@@ -19891,7 +19886,9 @@ mod tests {
         assert!(!bright_at(1.5), "nothing shows between them");
         assert!(bright_at(2.5), "the second shows");
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&output);
+        // Windows won't remove a file that is open.
+        drop(reader);
+        std::fs::remove_file(&output).expect("nothing holds on to it");
     }
 
     /// What a long subtitle file costs. `./scripts/cargo.ps1 test --release -p bareclip-app --bin bareclip how_long_captions_take '--' --ignored --nocapture`
@@ -21499,8 +21496,8 @@ mod tests {
             .set_placement(clip, small_in_a_corner());
         run_frame(&ctx, &mut editor, vec![]);
         pick_background(&ctx, &mut editor, "Blue");
-        let output =
-            std::env::temp_dir().join(format!("bareclip-ui-background-{}.mp4", std::process::id()));
+        let output = test_folder("bareclip-app-tests")
+            .join(format!("background-{}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&output);
 
         editor.start_export_to(&ctx, output.clone());
@@ -21517,7 +21514,9 @@ mod tests {
         let view = picture.view();
         let far = (view.height as usize / 2 - 4) * view.uv_stride + view.width as usize / 2 - 4;
         assert!(view.u[far] > 180, "the background shows: {}", view.u[far]);
-        let _ = std::fs::remove_file(&output);
+        // Windows won't remove a file that is open.
+        drop(reader);
+        std::fs::remove_file(&output).expect("nothing holds on to it");
     }
 
     #[test]
@@ -22590,9 +22589,8 @@ mod tests {
     /// made-up microphone, with no countdown and the video kept still.
     fn ready_to_record(ctx: &egui::Context, name: &str) -> (Editor, PathBuf) {
         let mut editor = with_videos(ctx, &[test_clip()]);
-        let folder = std::env::temp_dir()
-            .join("bareclip-app-recordings")
-            .join(format!("{name}-{}", std::process::id()));
+        let folder =
+            test_folder("bareclip-app-recordings").join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         editor.settings.recordings_folder = Some(folder.clone());
         editor.settings.countdown = false;
@@ -24605,11 +24603,7 @@ mod tests {
 
     /// Stands in for the folder picker, always picking the same folder.
     fn picks_another_folder(_from: &Path) -> Option<PathBuf> {
-        Some(
-            std::env::temp_dir()
-                .join("bareclip-app-recordings")
-                .join(format!("browsed-{}", std::process::id())),
-        )
+        Some(test_folder("bareclip-app-recordings").join(format!("browsed-{}", std::process::id())))
     }
 
     #[test]
@@ -25913,9 +25907,7 @@ mod tests {
 
     /// Stands in for the Recycle Bin: a folder of the test's own.
     fn test_bin() -> PathBuf {
-        std::env::temp_dir()
-            .join("bareclip-test-bin")
-            .join(std::process::id().to_string())
+        test_folder("bareclip-test-bin").join(std::process::id().to_string())
     }
 
     fn moves_to_test_bin(path: &Path) -> Result<(), String> {
@@ -26054,8 +26046,7 @@ mod tests {
 
     /// A file made by FFmpeg from these arguments, for the new kinds of file.
     fn made_with_ffmpeg(name: &str, arguments: &[&str]) -> PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-app-tests");
-        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let folder = test_folder("bareclip-app-tests");
         let path = folder.join(format!("{}-{name}", std::process::id()));
         let status = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y"])

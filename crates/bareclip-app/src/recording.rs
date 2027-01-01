@@ -1445,6 +1445,7 @@ pub(super) fn level_meter(ui: &mut egui::Ui, palette: &Palette, fill: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
 
     #[test]
     fn the_running_time_shows_whole_seconds() {
@@ -1474,9 +1475,7 @@ mod tests {
 
     #[test]
     fn a_name_already_taken_gets_a_number() {
-        let folder = std::env::temp_dir()
-            .join("bareclip-recording-names")
-            .join(std::process::id().to_string());
+        let folder = test_folder("bareclip-recording-names").join(std::process::id().to_string());
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).expect("the folder can be made");
         assert_eq!(unused_path(&folder, "a.m4a"), folder.join("a.m4a"));

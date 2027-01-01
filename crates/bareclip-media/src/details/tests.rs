@@ -1,10 +1,9 @@
 use super::*;
+use crate::test_folders::test_folder;
 use std::{path::PathBuf, process::Command};
 
 fn folder() -> PathBuf {
-    let folder = std::env::temp_dir()
-        .join("bareclip-details-tests")
-        .join(std::process::id().to_string());
+    let folder = test_folder("bareclip-details-tests").join(std::process::id().to_string());
     std::fs::create_dir_all(&folder).unwrap();
     folder
 }

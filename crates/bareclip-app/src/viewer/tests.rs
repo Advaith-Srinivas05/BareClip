@@ -1,13 +1,13 @@
 use super::*;
 use crate::components::DateTime;
 use crate::screen_camera::{self, Camera, KEPT_TEXTURES};
+use crate::test_folders::test_folder;
 use std::{process::Command, sync::OnceLock};
 
 /// A 4 second 320x180 video at 30 fps with a tone, whose frames count up in binary, so a
 /// frame can be told from its neighbours.
 fn make_video(name: &str, extension: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join("bareclip-viewer-tests");
-    std::fs::create_dir_all(&folder).expect("the folder can be created");
+    let folder = test_folder("bareclip-viewer-tests");
     let path = folder.join(format!("{name}-{}.{extension}", std::process::id()));
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -33,8 +33,7 @@ fn video() -> &'static Path {
 
 /// A 3 second MP3, with a cover if asked.
 fn make_song(name: &str, with_cover: bool) -> PathBuf {
-    let folder = std::env::temp_dir().join("bareclip-viewer-tests");
-    std::fs::create_dir_all(&folder).expect("the folder can be created");
+    let folder = test_folder("bareclip-viewer-tests");
     let path = folder.join(format!("{name}-{}.mp3", std::process::id()));
     let mut command = Command::new("ffmpeg");
     command.args(["-hide_banner", "-loglevel", "error", "-y"]);
@@ -157,9 +156,8 @@ fn near(a: Ticks, b: Ticks, within: f64) -> bool {
 }
 
 fn temporary_folder(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir()
-        .join("bareclip-viewer-tests")
-        .join(format!("{name}-{}", std::process::id()));
+    let folder =
+        test_folder("bareclip-viewer-tests").join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).expect("the folder can be created");
     folder
@@ -1736,8 +1734,7 @@ fn a_tag_change_finishes_in_mini_view_and_says_there_if_it_failed() {
 fn long_video() -> &'static Path {
     static VIDEO: OnceLock<PathBuf> = OnceLock::new();
     VIDEO.get_or_init(|| {
-        let folder = std::env::temp_dir().join("bareclip-viewer-tests");
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = test_folder("bareclip-viewer-tests");
         let path = folder.join(format!("long-{}.mp4", std::process::id()));
         let status = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -1963,9 +1960,7 @@ fn change_artist(ctx: &egui::Context, viewer: &mut Viewer) {
 
 /// Moves a file into a folder of the tests' own, in place of the Recycle Bin.
 fn test_trash(path: &Path) -> Result<(), String> {
-    let bin = std::env::temp_dir()
-        .join("bareclip-viewer-tests")
-        .join(format!("bin-{}", std::process::id()));
+    let bin = test_folder("bareclip-viewer-tests").join(format!("bin-{}", std::process::id()));
     std::fs::create_dir_all(&bin).map_err(|error| error.to_string())?;
     std::fs::rename(path, bin.join(path.file_name().unwrap())).map_err(|error| error.to_string())
 }
@@ -3169,6 +3164,7 @@ fn draw_player_screens_in(theme: egui::Theme, suffix: &str) {
 /// `BARECLIP_LAYER_FILES`, or a generated one. Build first with
 /// `./scripts/cargo.ps1 build --release -p bareclip-app`, then run with
 /// `./scripts/cargo.ps1 test --release -p bareclip-app first_picture_time '--' --ignored --nocapture`
+/// It opens with starting settings, so the graphics chip is Automatic's unless `BARECLIP_GPU` says.
 #[test]
 #[ignore = "opens real windows and times them"]
 fn first_picture_time() {
@@ -3183,16 +3179,12 @@ fn first_picture_time() {
         |_| vec![video().to_owned()],
         |list| list.split(';').map(PathBuf::from).collect(),
     );
-    let report = temporary_folder("first-picture").join("time.txt");
+    let folder = temporary_folder("first-picture");
+    let report = folder.join("time.txt");
     for file in files {
         for attempt in 0..3 {
             let _ = std::fs::remove_file(&report);
-            let mut child = Command::new(&app)
-                .arg(handoff_flag())
-                .arg(&file)
-                .env(FIRST_PICTURE_VARIABLE, &report)
-                .spawn()
-                .unwrap();
+            let mut child = timed_launch(&app, &file, &report, &folder).spawn().unwrap();
             let started = Instant::now();
             while !report.exists() && started.elapsed() < Duration::from_secs(20) {
                 thread::sleep(Duration::from_millis(20));
@@ -3204,8 +3196,34 @@ fn first_picture_time() {
     }
 }
 
-fn handoff_flag() -> &'static str {
-    crate::handoff::PLAY_FLAG
+/// Starts a player of its own, so one already open keeps what it is showing, with its settings in
+/// this folder, so the real ones aren't read or changed.
+fn timed_launch(app: &Path, file: &Path, report: &Path, settings: &Path) -> Command {
+    let mut command = Command::new(app);
+    command
+        .args([crate::handoff::PLAY_FLAG, crate::handoff::NEW_WINDOW_FLAG])
+        .arg(file)
+        .env(FIRST_PICTURE_VARIABLE, report)
+        .env(crate::storage::APP_FOLDER_VARIABLE, settings);
+    command
+}
+
+#[test]
+fn a_timed_launch_leaves_an_open_player_and_the_real_settings_alone() {
+    let (file, settings) = (Path::new(r"C:\a.mp4"), Path::new(r"C:\made up"));
+    let command = timed_launch(Path::new("bareclip.exe"), file, Path::new("time"), settings);
+
+    let launch = crate::handoff::read_launch(command.get_args().map(Into::into));
+    assert_eq!(launch.kind, crate::handoff::LaunchKind::Play);
+    assert!(launch.new_window);
+    assert_eq!(launch.paths, [file]);
+    let folder = command
+        .get_envs()
+        .find(|(name, _)| *name == crate::storage::APP_FOLDER_VARIABLE);
+    assert_eq!(
+        folder.and_then(|(_, value)| value),
+        Some(settings.as_os_str())
+    );
 }
 
 /// Runs frames until whatever is fading in or out has finished.
@@ -4630,6 +4648,18 @@ fn folder_with_long_sound(name: &str) -> (PathBuf, PathBuf) {
     (folder, path)
 }
 
+/// Removes a folder too big to leave for later, once whatever had its files open has let go.
+fn remove_once_free(folder: &Path) {
+    let started = Instant::now();
+    while let Err(error) = std::fs::remove_dir_all(folder) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the folder stayed in use: {error}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn names_in(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
@@ -4668,6 +4698,8 @@ fn closing_partway_through_a_tag_change_leaves_only_the_original() {
         std::fs::read(&path).unwrap() == before,
         "the file is as it was"
     );
+    drop(viewer);
+    remove_once_free(&folder);
 }
 
 #[test]
@@ -4700,6 +4732,8 @@ fn closing_partway_through_a_trim_leaves_no_part_of_it() {
             ["long.mka"],
             "trimmer closed first: {cancelled_first}"
         );
+        drop(viewer);
+        remove_once_free(&folder);
     }
 }
 

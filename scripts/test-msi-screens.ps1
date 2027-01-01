@@ -108,8 +108,9 @@ function Assert-NotLaunched([string]$Folder) {
     Start-Sleep -Seconds 5
     $Exe = Join-Path $Folder 'bareclip.exe'
     $Found = Get-Process bareclip -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }
-    Assert-That ($null -eq $Found) 'an unticked box leaves the app closed'
+    # Closed before the check, which ends the script if it fails.
     if ($Found) { $Found | Stop-Process -Force }
+    Assert-That ($null -eq $Found) 'an unticked box leaves the app closed'
 }
 
 function Get-AllText($Page) {
@@ -193,9 +194,8 @@ function Save-Picture([string]$Name, [string]$Inside, [string]$Title = 'BareClip
     $Image.Dispose()
 }
 
+& (Join-Path $PSScriptRoot 'assert-not-installed.ps1')
 if ((Test-Path $StartMenu) -or (Test-Path $Desktop)) { throw 'A BareClip shortcut already exists, so this test will not touch it.' }
-if (Test-Path 'HKCU:\Software\BareClip') { throw 'BareClip is already installed, so this test will not touch it.' }
-if (Test-Path 'HKLM:\Software\BareClip') { throw 'BareClip is already installed for everyone, so this test will not touch it.' }
 New-Item -ItemType Directory -Force $Parent | Out-Null
 
 # Everyone needs administrator permission to finish, so this walk normally stops at the last page.

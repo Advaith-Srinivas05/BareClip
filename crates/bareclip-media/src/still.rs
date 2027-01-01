@@ -140,11 +140,11 @@ fn to_still(decoded: &frame::Video) -> Result<StillPicture, MediaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folders::test_folder;
 
     /// An MP3 of a second's tone, with a red 64x48 cover if asked.
     fn song(name: &str, with_cover: bool) -> std::path::PathBuf {
-        let folder = std::env::temp_dir().join("bareclip-cover-tests");
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = test_folder("bareclip-cover-tests");
         let path = folder.join(format!("{name}-{}.mp3", std::process::id()));
         let mut command = std::process::Command::new("ffmpeg");
         command.args(["-hide_banner", "-loglevel", "error", "-y"]);
