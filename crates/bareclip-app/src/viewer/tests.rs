@@ -2446,6 +2446,57 @@ fn copies_are_named_trimmed_then_numbered() {
     );
 }
 
+/// The Save window starts from this name and gives its ending back, so a kind it names that
+/// `cut_sound` can't write would always fail.
+#[test]
+fn sound_of_every_kind_is_named_as_a_kind_that_can_be_written() {
+    let folder = temporary_folder("trim-sound-names");
+    for extension in crate::text::VIDEO_EXTENSIONS
+        .iter()
+        .chain(&crate::text::AUDIO_EXTENSIONS)
+    {
+        let named = trim::copy_name(&folder.join(format!("Song.{extension}")), true);
+        let expected = if *extension == "avi" {
+            "mka"
+        } else {
+            extension
+        };
+        assert_eq!(named, folder.join(format!("Song (trimmed).{expected}")));
+        assert!(bareclip_media::can_cut_sound_into(&named), "{extension}");
+    }
+}
+
+#[test]
+fn a_video_kind_of_file_holding_only_sound_is_trimmed() {
+    let ctx = context();
+    let folder = temporary_folder("trim-sound-in-video");
+    for (name, codec, saved_as) in [
+        ("talk.mp4", "aac", "talk (trimmed).mp4"),
+        ("talk.mkv", "libopus", "talk (trimmed).mkv"),
+        ("talk.avi", "pcm_s16le", "talk (trimmed).mka"),
+    ] {
+        let path = folder.join(name);
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3"])
+            .args(["-c:a", codec])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut viewer = trimmer_on(&ctx, &path);
+        viewer.set_trim_start(seconds(0.5));
+        viewer.set_trim_end(seconds(2.0));
+        viewer.save_trim(&ctx, None);
+        let saved = wait_for_save(&ctx, &mut viewer);
+        assert_eq!(saved, folder.join(saved_as));
+        let info = bareclip_media::probe(&saved).unwrap();
+        assert!(info.is_sound_only(), "{name}");
+        let length = info.duration.as_seconds();
+        assert!((length - 1.5).abs() < 0.06, "{name}: {length}");
+    }
+}
+
 #[test]
 fn with_no_editor_open_the_player_asks_to_become_one_with_the_whole_file() {
     let ctx = context();

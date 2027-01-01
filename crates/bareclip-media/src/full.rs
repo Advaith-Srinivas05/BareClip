@@ -19,7 +19,7 @@ use ffmpeg_next::{
 use crate::{
     encoders::usable,
     error::MediaError,
-    export::temporary_path,
+    export::claim_temporary,
     media_foundation::OpenEncoder,
     preview::{seek_to_seconds, threaded_context},
     probe::{discard_other_streams, to_time_base},
@@ -730,12 +730,35 @@ impl VideoWriter {
             })
             .ok_or(ffmpeg::Error::EncoderNotFound)?;
 
-        let temporary = if growing {
-            path.to_owned()
-        } else {
-            temporary_path(path)
-        };
-        let mut output = format::output(&temporary)?;
+        if growing {
+            return Self::start(path, path, settings, encoder, encoder_name, pixel, true);
+        }
+        let temporary = claim_temporary(path)?;
+        Self::start(
+            path,
+            &temporary,
+            settings,
+            encoder,
+            encoder_name,
+            pixel,
+            false,
+        )
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
+    }
+
+    /// Opens `temporary` and writes the start of the video in it.
+    fn start(
+        path: &Path,
+        temporary: &Path,
+        settings: &VideoSettings,
+        encoder: OpenEncoder,
+        encoder_name: String,
+        pixel: Pixel,
+        growing: bool,
+    ) -> Result<Self, MediaError> {
+        let mut output = format::output(temporary)?;
         let video_time_base = Rational(settings.frame_rate.1, settings.frame_rate.0);
         {
             let id = match settings.format {
@@ -771,7 +794,7 @@ impl VideoWriter {
             .collect();
         Ok(Self {
             output: Some(output),
-            temporary,
+            temporary: temporary.to_owned(),
             target: path.to_owned(),
             picture: frame::Video::new(pixel, settings.width, settings.height),
             encoder,
@@ -937,7 +960,9 @@ impl VideoWriter {
         // The file has to be closed before it can be moved.
         self.output = None;
         if !self.growing {
-            std::fs::rename(&self.temporary, &self.target)?;
+            std::fs::rename(&self.temporary, &self.target).inspect_err(|_| {
+                let _ = std::fs::remove_file(&self.temporary);
+            })?;
         }
         Ok(())
     }

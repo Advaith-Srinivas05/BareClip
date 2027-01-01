@@ -23,6 +23,9 @@ const JOIN_TOLERANCE_FRAMES: i64 = 32;
 /// How far ahead of a track with nothing to give the others can decode before it counts as silent
 /// for now, so a track that starts late can't pull a whole file into memory.
 const MOST_SECONDS_AHEAD: i64 = 2;
+/// How much of a clip's sound can be missing at its end before an export counts it as lost. Sound
+/// often ends a moment before its file says it does.
+const LITTLE: Ticks = Ticks(TICKS_PER_SECOND / 4);
 /// Below this, sound passes through untouched. Above it, it is eased in under full scale.
 const LIMIT_KNEE: f32 = 0.8;
 
@@ -161,6 +164,8 @@ struct SpanReader {
     /// Where the span's footage starts, in frames at the rate the file is decoded at.
     source_start: i64,
     ended: bool,
+    /// What stopped the file being read before its end.
+    broke: Option<MediaError>,
 }
 
 impl SpanReader {
@@ -204,6 +209,7 @@ impl SpanReader {
             cleaning,
             source_start: frame_at(span.source.start, decode_rate),
             ended: false,
+            broke: None,
         })
     }
 
@@ -246,10 +252,37 @@ impl SpanReader {
                     }
                 }
                 Ok(AudioStep::Pending) => {}
-                // A damaged file should cost a moment of sound, not the whole mix.
-                Ok(AudioStep::End) | Err(_) => self.ended = true,
+                Ok(AudioStep::End) => {
+                    self.ended = true;
+                    self.broke = self.preview.read_error();
+                }
+                // A damaged file should cost its own sound, not the whole mix.
+                Err(error) => {
+                    self.ended = true;
+                    self.broke = Some(error);
+                }
             }
         }
+    }
+
+    /// Why sound the span wants up to this frame couldn't be had, if that is more than the file
+    /// having no more of it.
+    fn lost(&self, span: &MixSpan, until: i64, rate: u32) -> Option<String> {
+        let end = frame_at(span.source.duration(), rate) - frame_at(LITTLE, rate);
+        let wanted = || {
+            let tracks = self.tracks.iter().enumerate();
+            tracks.filter(|(track, _)| span.wants(*track))
+        };
+        let lacks = |reached: i64| reached < until.min(end);
+        // One track can end long before another, so only the longest says where reading stopped.
+        let furthest = wanted().map(|(_, buffer)| buffer.end()).max()?;
+        if let Some(error) = self.broke.as_ref().filter(|_| lacks(furthest)) {
+            return Some(error.to_string());
+        }
+        wanted()
+            .filter(|(_, buffer)| lacks(buffer.end()))
+            .find_map(|(track, _)| self.preview.decode_error(track))
+            .map(|error| error.to_string())
     }
 
     fn clean_what_is_ready(&mut self, rate: u32) {
@@ -356,6 +389,8 @@ pub struct TimelineMix {
     rate: u32,
     position: i64,
     problem: Option<String>,
+    /// The most recent file that opened, but whose sound couldn't be had.
+    lost: Option<String>,
 }
 
 impl TimelineMix {
@@ -367,6 +402,7 @@ impl TimelineMix {
             rate,
             position: frame_at(at, rate),
             problem: None,
+            lost: None,
         }
     }
 
@@ -378,6 +414,12 @@ impl TimelineMix {
     /// The most recent file that couldn't be read, once.
     pub fn take_problem(&mut self) -> Option<String> {
         self.problem.take()
+    }
+
+    /// The same, but also for a file that opened and then broke part way or couldn't be decoded. An
+    /// export has to stop for either, where the preview carries on without the sound.
+    pub fn take_lost_sound(&mut self) -> Option<String> {
+        self.problem.take().or_else(|| self.lost.take())
     }
 
     /// Moves to a moment on the timeline.
@@ -418,10 +460,7 @@ impl TimelineMix {
     fn open_reader(&mut self, index: usize, from: i64) {
         match SpanReader::open(&self.spans[index], self.rate, from) {
             Ok(reader) => self.readers[index] = Some(reader),
-            Err(error) => {
-                let name = self.spans[index].path.display();
-                self.problem = Some(format!("The sound of {name} could not be read. {error}"));
-            }
+            Err(error) => self.problem = Some(unread(&self.spans[index], &error.to_string())),
         }
     }
 
@@ -483,6 +522,9 @@ impl TimelineMix {
                 .map_or(finish, |stretch| stretch.needs_until(finish))
         };
         reader.fill_to(span, until, rate);
+        if let Some(error) = reader.lost(span, until, rate) {
+            self.lost = Some(unread(span, &error));
+        }
 
         let length = span.length();
         let mut stretched = Vec::new();
@@ -530,6 +572,11 @@ impl TimelineMix {
             }
         }
     }
+}
+
+fn unread(span: &MixSpan, error: &str) -> String {
+    let name = span.path.display();
+    format!("The sound of {name} could not be read. {error}")
 }
 
 /// The gain over a stretch of a span if it doesn't change, which is nearly always.
@@ -890,6 +937,76 @@ mod tests {
             near(sound[frame * CHANNELS], 0.25);
         }
         near(level_at(&sound, 1.1), 0.0);
+    }
+
+    /// Mixes a stretch block by block, as an export does, and says what sound was lost.
+    fn lost_from(mix: &mut TimelineMix, length: f64) -> Option<String> {
+        let mut buses = vec![Vec::new()];
+        while mix.position() < frames(length) as i64 {
+            mix.fill(4096, &mut buses);
+            // The preview only hears about files that won't open.
+            assert_eq!(mix.problem, None);
+            if let Some(lost) = mix.take_lost_sound() {
+                return Some(lost);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_file_that_breaks_part_way_is_lost_sound() {
+        let path = level_file("breaks", &[0.25]);
+        for speed in [1.0, 1.5] {
+            for clean in [false, true] {
+                let mut clip = at_speed(span(&path, 0.0, 0.0, 2.0), speed);
+                clip.sound.noise_suppression = clean;
+                let mut mix = TimelineMix::new(vec![clip], RATE, Ticks(0));
+                mix.fill(4096, &mut [Vec::new()]);
+
+                // Windows refuses to read a locked file, as it does one on a lost drive.
+                let file = std::fs::File::open(&path).expect("it opens");
+                file.lock().expect("it locks");
+                let lost = lost_from(&mut mix, 1.0).expect("the sound is lost");
+
+                assert!(lost.contains("breaks"), "{lost}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_ends_before_its_clip_is_not_lost_sound() {
+        for (from, length) in [(0.0, 2.1), (0.0, 5.0), (1.5, 3.0), (3.0, 1.0)] {
+            let clip = span(quarter(), 0.0, from, length);
+            let mut mix = TimelineMix::new(vec![clip], RATE, Ticks(0));
+
+            assert_eq!(lost_from(&mut mix, length), None, "{length} from {from}");
+        }
+    }
+
+    #[test]
+    fn sound_that_cant_be_decoded_is_lost_sound() {
+        let whole = level_file("undecodable", &[0.25]);
+        let path = whole.with_extension("ac3.mkv");
+        let made = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&whole)
+            .args(["-c:a", "ac3"])
+            .arg(&path)
+            .status();
+        assert!(made.expect("ffmpeg is on PATH").success());
+        let mut bytes = std::fs::read(&path).expect("it can be read");
+        // Without its mark, no block of the sound can be decoded.
+        for at in 0..bytes.len() - 1 {
+            if bytes[at..at + 2] == [0x0B, 0x77] {
+                bytes[at..at + 2].fill(0);
+            }
+        }
+        std::fs::write(&path, bytes).expect("it can be written");
+        let mut mix = TimelineMix::new(vec![span(&path, 0.0, 0.0, 2.0)], RATE, Ticks(0));
+
+        let lost = lost_from(&mut mix, 2.0).expect("the sound is lost");
+
+        assert!(lost.contains("undecodable"), "{lost}");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use ffmpeg_next::{Rational, codec, encoder, ffi, format, format::Pixel, frame, s
 
 use crate::{
     error::MediaError,
-    export::temporary_path,
+    export::{claim_file, claim_temporary},
     full::{VideoSettings, coefficients_of},
 };
 
@@ -345,12 +345,11 @@ unsafe impl Send for Converter {}
 impl GifWriter {
     pub fn create(path: &Path, settings: &VideoSettings) -> Result<Self, MediaError> {
         crate::init()?;
-        let pictures_path = temporary_path(path).with_extension("pictures");
-        let pictures = BufWriter::new(File::create(&pictures_path)?);
+        let (pictures_path, pictures) = claim_file(&path.with_extension("partial.pictures"))?;
         Ok(Self {
             target: path.to_owned(),
             pictures_path,
-            pictures: Some(pictures),
+            pictures: Some(BufWriter::new(pictures)),
             width: settings.width,
             height: settings.height,
             frame_rate: settings.frame_rate,
@@ -478,15 +477,12 @@ impl GifWriter {
         }
         let palette = choose_palette(&self.histogram);
         let mut table = NearestTable::new(&palette);
-        let temporary = temporary_path(&self.target);
-        let written = self.encode(&temporary, &palette, &mut table);
-        let _ = fs::remove_file(&self.pictures_path);
-        if written.is_ok() {
-            fs::rename(&temporary, &self.target)?;
-        } else {
-            let _ = fs::remove_file(&temporary);
-        }
-        written
+        let temporary = claim_temporary(&self.target)?;
+        self.encode(&temporary, &palette, &mut table)
+            .and_then(|()| Ok(fs::rename(&temporary, &self.target)?))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&temporary);
+            })
     }
 
     fn encode(
@@ -584,10 +580,9 @@ fn drain(
 
 impl Drop for GifWriter {
     fn drop(&mut self) {
-        if self.pictures.take().is_some() {
-            let _ = fs::remove_file(&self.pictures_path);
-            let _ = fs::remove_file(temporary_path(&self.target));
-        }
+        // The file has to be closed before it can be removed.
+        self.pictures = None;
+        let _ = fs::remove_file(&self.pictures_path);
     }
 }
 

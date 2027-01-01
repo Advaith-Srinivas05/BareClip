@@ -6159,21 +6159,43 @@ impl Editor {
     }
 
     fn plan_description(&self) -> Option<String> {
-        let mut copied = 0;
-        let mut encoded = 0;
-        for clip in self.project.tracks.played().clips() {
-            let entry = self.entry(clip.media)?;
-            let index = entry.index.as_ref()?;
-            let mode = if self.sound_is_plain() {
-                self.mode
-            } else {
-                CutMode::FrameExact
-            };
-            let plan = plan_export(index, &[clip.source], entry.info.video.time_base, mode);
-            copied += plan.copied_frames;
-            encoded += plan.encoded_frames;
+        let plain_sound = self.sound_is_plain();
+        let mode = if plain_sound {
+            self.mode
+        } else {
+            CutMode::FrameExact
+        };
+        let (mut copied, mut encoded) = self.planned_frames(mode)?;
+        // A format with no encoder for exact cuts gets keyframe cuts instead.
+        let first = self.project.tracks.played().clips().first()?.media;
+        if plain_sound && encoded > 0 && !can_write_gaps(&self.entry(first)?.info.video.codec) {
+            (copied, encoded) = self.planned_frames(CutMode::Keyframe)?;
         }
         Some(text::plan_summary(copied, encoded))
+    }
+
+    /// How many frames a copying export would copy and re-encode.
+    fn planned_frames(&self, mode: CutMode) -> Option<(usize, usize)> {
+        // Clips of one video that touch are planned together, the same as in the export.
+        let mut runs: Vec<(MediaId, Ticks, Vec<TimeRange>)> = Vec::new();
+        for clip in self.project.tracks.played().clips() {
+            match runs.last_mut() {
+                Some((media, end, ranges)) if *media == clip.media && *end == clip.start => {
+                    *end = clip.end();
+                    ranges.push(clip.source);
+                }
+                _ => runs.push((clip.media, clip.end(), vec![clip.source])),
+            }
+        }
+        let mut frames = (0, 0);
+        for (media, _, ranges) in runs {
+            let entry = self.entry(media)?;
+            let index = entry.index.as_ref()?;
+            let plan = plan_export(index, &ranges, entry.info.video.time_base, mode);
+            frames.0 += plan.copied_frames;
+            frames.1 += plan.encoded_frames;
+        }
+        Some(frames)
     }
 }
 
@@ -14863,6 +14885,70 @@ mod tests {
         assert!(exact.contains("30 frames are copied"), "{exact}");
         assert!(exact.contains("30 around the cuts"), "{exact}");
         assert!(fast.contains("All 90 frames are copied"), "{fast}");
+    }
+
+    /// Exports by copying, and checks that the window promised what came out.
+    fn check_promise(editor: &Editor, name: &str, frames: usize) {
+        let promise = editor.plan_description().expect("the frames are read");
+        let folder = std::env::temp_dir().join("bareclip-app-tests");
+        let output = folder.join(format!("{name}-{}.mkv", std::process::id()));
+        let request = ExportRequest {
+            output: output.clone(),
+            parts: editor.export_parts().expect("the frames are read"),
+            mode: editor.mode,
+        };
+        let report = export(&request, &AtomicBool::new(false), &|_| {}).expect("it exports");
+        let _ = std::fs::remove_file(&output);
+
+        assert_eq!(report.copied_frames, frames, "{name}");
+        assert_eq!(report.encoded_frames, 0, "{name}");
+        assert!(
+            promise.contains(&format!("All {frames} frames are copied")),
+            "{name}: {promise}"
+        );
+    }
+
+    #[test]
+    fn the_dialog_counts_split_and_repeated_clips_as_they_export() {
+        let ctx = context();
+        let mut editor = with_videos(&ctx, &[test_clip()]);
+        editor.mode = CutMode::Keyframe;
+        // Both halves of a split between keyframes need the same second of footage, once.
+        editor.seek(Ticks::from_seconds(1.5));
+        editor.split_at_playhead();
+        check_promise(&editor, "promise-split", 120);
+
+        let mut editor = with_videos(&ctx, &[test_clip()]);
+        editor.mode = CutMode::Keyframe;
+        editor.duplicate_clip(editor.project.tracks.played().clips()[0].id);
+        check_promise(&editor, "promise-twice", 240);
+    }
+
+    #[test]
+    fn the_dialog_knows_when_exact_cuts_are_not_to_be_had() {
+        let ctx = context();
+        let folder = std::env::temp_dir().join("bareclip-app-tests");
+        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let old = folder.join(format!("editor-mpeg4-{}.mp4", std::process::id()));
+        let made = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=s=320x180:r=30:d=4,format=yuv420p"])
+            .args(["-c:v", "mpeg4", "-g", "30", "-sc_threshold", "1000000000"])
+            .arg(&old)
+            .status()
+            .expect("ffmpeg is on PATH");
+        assert!(made.success());
+        let mut editor = with_videos(&ctx, &[&old]);
+        let id = editor.project.tracks.played().clips()[0].id;
+        let duration = editor.media[0].info.duration;
+        let min = Ticks::from_seconds(MIN_CLIP_SECONDS);
+        editor
+            .project
+            .tracks
+            .trim(id, ClipEdge::End, Ticks::from_seconds(2.5), duration, min);
+
+        assert_eq!(editor.mode, CutMode::FrameExact);
+        check_promise(&editor, "promise-mpeg4", 90);
     }
 
     #[test]

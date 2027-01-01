@@ -1,13 +1,13 @@
 //! Puts new sound with a video that was copied, so changing the sound doesn't mean redrawing the
 //! picture.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ffmpeg_next::{self as ffmpeg, Packet, Rational, codec, encoder, format, media::Type};
 
 use crate::{
     MediaError,
-    export::temporary_path,
+    export::claim_temporary,
     full::{SOUND_CHANNELS, SoundLabel, SoundOutput},
 };
 
@@ -149,7 +149,7 @@ pub fn join_picture_and_sound(
     output_path: &Path,
 ) -> Result<(), MediaError> {
     crate::init()?;
-    let temporary: PathBuf = temporary_path(output_path);
+    let temporary = claim_temporary(output_path)?;
     let result = write_joined(picture, sound, &temporary);
     match result {
         Ok(()) => std::fs::rename(&temporary, output_path).map_err(MediaError::from),

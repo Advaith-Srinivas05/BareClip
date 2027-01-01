@@ -2,6 +2,8 @@
 
 use std::{
     collections::HashMap,
+    fs::File,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
@@ -1254,13 +1256,38 @@ fn write_audio_packet(
     Ok(())
 }
 
-pub(crate) fn temporary_path(output: &Path) -> PathBuf {
+fn temporary_path(output: &Path) -> PathBuf {
     let extension = output.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
     let stem = output
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("export");
     output.with_file_name(format!("{stem}.partial.{extension}"))
+}
+
+/// Makes an empty file called `usual`, or `usual` with a number after it if something already has
+/// that name, so that no file but this one is ever written to or removed.
+pub fn claim_file(usual: &Path) -> io::Result<(PathBuf, File)> {
+    let stem = usual.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = usual.extension().unwrap_or_default().to_string_lossy();
+    let mut path = usual.to_owned();
+    let mut number = 2;
+    loop {
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                path = usual.with_file_name(format!("{stem} {number}.{extension}"));
+                number += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Makes an empty file beside `output` to write into, under a name nothing else has. Whoever
+/// asks for it removes it if the writing fails.
+pub(crate) fn claim_temporary(output: &Path) -> io::Result<PathBuf> {
+    claim_file(&temporary_path(output)).map(|(path, _)| path)
 }
 
 /// Works out what an export would do, without doing it.
@@ -1451,7 +1478,7 @@ fn run(
         return Err(MediaError::NothingToExport);
     }
 
-    let temporary = temporary_path(&request.output);
+    let temporary = claim_temporary(&request.output)?;
     let result = run_export(&ExportJob {
         request,
         temporary: &temporary,

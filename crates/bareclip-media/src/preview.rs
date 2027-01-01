@@ -417,11 +417,18 @@ pub enum AudioStep {
     End,
 }
 
+/// More frames than a resampler holds back between blocks.
+const MOST_HELD_BACK: usize = 1024;
+
 struct AudioTrackDecoder {
     decoder: decoder::Audio,
     resampler: Option<resampling::Context>,
     time_base: Rational,
     finished: bool,
+    /// Whether any sound has come out.
+    decoded: bool,
+    /// The last thing the decoder couldn't make sense of.
+    refused: Option<ffmpeg::Error>,
 }
 
 pub struct AudioPreview {
@@ -453,6 +460,8 @@ impl AudioPreview {
                     resampler: None,
                     time_base: stream.time_base(),
                     finished: false,
+                    decoded: false,
+                    refused: None,
                 },
             ));
         }
@@ -496,6 +505,20 @@ impl AudioPreview {
             .collect()
     }
 
+    /// What stopped the file being read, if it was more than the file ending. A lost drive can look
+    /// like the end of the file, because some formats report both the same way.
+    pub fn read_error(&self) -> Option<MediaError> {
+        // SAFETY: the context is live, and `error` is a plain field of its reader, if it has one.
+        let error = unsafe { (*self.input.as_ptr()).pb.as_ref() }.map_or(0, |reader| reader.error);
+        (error < 0 && error != ffi::AVERROR_EOF).then(|| ffmpeg::Error::from(error).into())
+    }
+
+    /// Why a track has given no sound at all, if its sound can't be decoded.
+    pub fn decode_error(&self, track: usize) -> Option<MediaError> {
+        let track = &self.tracks.get(track)?.1;
+        track.refused.filter(|_| !track.decoded).map(Into::into)
+    }
+
     pub fn next_step(&mut self) -> Result<AudioStep, MediaError> {
         if self.tracks.is_empty() {
             return Ok(AudioStep::End);
@@ -524,7 +547,9 @@ impl AudioPreview {
                 if let Some((_, track)) = self.tracks.iter_mut().find(|(index, _)| *index == stream)
                 {
                     // A damaged packet should cost a moment of sound, not the whole preview.
-                    let _ = track.decoder.send_packet(&packet);
+                    if let Err(error) = track.decoder.send_packet(&packet) {
+                        track.refused = Some(error);
+                    }
                 }
             }
             Err(ffmpeg::Error::Eof) => {
@@ -545,6 +570,7 @@ impl AudioPreview {
         if track.decoder.receive_frame(&mut decoded).is_err() {
             return Ok(None);
         }
+        track.decoded = true;
 
         // Every block needs labelling, or one with no layout of its own stops matching the first.
         let layout = if decoded.channel_layout().is_empty() {
@@ -553,6 +579,18 @@ impl AudioPreview {
             decoded.channel_layout()
         };
         decoded.set_channel_layout(layout);
+        // A recording can change its sound part way, such as from 5.1 to stereo, and a resampler
+        // only takes the kind it was made for.
+        let mut held_back = Vec::new();
+        if let Some(resampler) = &mut track.resampler {
+            let input = resampler.input();
+            if (input.format, input.channel_layout, input.rate)
+                != (decoded.format(), layout, decoded.rate())
+            {
+                held_back = drained(resampler)?;
+                track.resampler = None;
+            }
+        }
         if track.resampler.is_none() {
             track.resampler = Some(resampling::Context::get(
                 decoded.format(),
@@ -593,14 +631,9 @@ impl AudioPreview {
             );
             resampler.run(&decoded, &mut converted)?;
         }
-        let frames = converted.samples();
-        let bytes = converted.data(0);
-        let samples = bytes[..frames * 2 * size_of::<f32>()]
-            .as_chunks::<{ size_of::<f32>() }>()
-            .0
-            .iter()
-            .map(|sample| f32::from_ne_bytes(*sample))
-            .collect();
+        start_frame -= (held_back.len() / 2) as i64;
+        let mut samples = held_back;
+        samples.extend(stereo_samples(&converted));
 
         Ok(Some(AudioChunk {
             track: position,
@@ -608,6 +641,25 @@ impl AudioPreview {
             samples,
         }))
     }
+}
+
+fn stereo_samples(sound: &frame::Audio) -> impl Iterator<Item = f32> {
+    sound.data(0)[..sound.samples() * 2 * size_of::<f32>()]
+        .as_chunks::<{ size_of::<f32>() }>()
+        .0
+        .iter()
+        .map(|sample| f32::from_ne_bytes(*sample))
+}
+
+/// The last of the sound a resampler is holding back, before it is let go.
+fn drained(resampler: &mut resampling::Context) -> Result<Vec<f32>, MediaError> {
+    let mut rest = frame::Audio::new(
+        Sample::F32(SampleType::Packed),
+        MOST_HELD_BACK,
+        ChannelLayout::STEREO,
+    );
+    resampler.flush(&mut rest)?;
+    Ok(stereo_samples(&rest).collect())
 }
 
 #[cfg(test)]

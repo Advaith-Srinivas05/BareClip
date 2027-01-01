@@ -143,6 +143,44 @@ pub fn beeps_44k_m4a() -> PathBuf {
     })
 }
 
+/// A recording whose sound changes part way: two seconds of beeps in one channel layout and rate,
+/// then two in another, in one MPEG-TS stream.
+pub fn changing_sound_ts(codec: &str, sounds: [(&str, u32); 2]) -> PathBuf {
+    let [(first, first_rate), (then, then_rate)] = sounds;
+    let name = format!("changing-{codec}-{first}-{first_rate}-{then}-{then_rate}.ts");
+    cached(&name, |path| {
+        let mut joined = Vec::new();
+        for (half, (layout, rate)) in sounds.into_iter().enumerate() {
+            let part = path.with_extension(format!("{half}.ts"));
+            run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &beep_source_at(2, rate),
+                    "-af",
+                    &format!("aformat=channel_layouts={layout}"),
+                    "-c:a",
+                    codec,
+                    "-strict",
+                    "-2",
+                    "-muxdelay",
+                    "0",
+                    "-muxpreload",
+                    "0",
+                    // The second half carries on from the time the first one ends.
+                    "-output_ts_offset",
+                    &(half * 2).to_string(),
+                ],
+                &part,
+            );
+            joined.extend(std::fs::read(&part).expect("it can be read"));
+            let _ = std::fs::remove_file(&part);
+        }
+        std::fs::write(path, joined).expect("it can be written");
+    })
+}
+
 /// H.264 with no audio at all.
 pub fn silent_mp4() -> PathBuf {
     cached("silent.mp4", |path| {

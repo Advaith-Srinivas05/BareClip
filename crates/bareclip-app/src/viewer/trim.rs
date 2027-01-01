@@ -116,28 +116,31 @@ pub struct Trimmer {
 
 /// Whether a trim of this file is saved as the same kind of file.
 pub fn keeps_its_kind(path: &Path, sound: bool) -> bool {
+    if sound {
+        return bareclip_media::can_cut_sound_into(path);
+    }
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    sound || COPIED_CONTAINERS.contains(&extension.as_str())
+    COPIED_CONTAINERS.contains(&extension.as_str())
 }
 
 /// Where Save as copy puts a trim: beside the original, as `<name> (trimmed).<ext>`, then
-/// `(trimmed 2)` and so on, as an MP4 if the kind can't be kept.
+/// `(trimmed 2)` and so on, as an MP4 if the kind can't be kept, or an MKA for sound.
 pub fn copy_name(path: &Path, sound: bool) -> PathBuf {
     let stem = path
         .file_stem()
         .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-    let extension = if keeps_its_kind(path, sound) {
-        path.extension().map_or_else(
-            || "mp4".to_owned(),
+    let other_kind = if sound { "mka" } else { "mp4" };
+    let extension = path
+        .extension()
+        .filter(|_| keeps_its_kind(path, sound))
+        .map_or_else(
+            || other_kind.to_owned(),
             |extension| extension.to_string_lossy().into_owned(),
-        )
-    } else {
-        "mp4".to_owned()
-    };
+        );
     let mut number = 1;
     loop {
         let label = if number == 1 {

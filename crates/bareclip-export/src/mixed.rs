@@ -11,7 +11,7 @@ use bareclip_audio::{Bus, MixSpan, TimelineMix};
 use bareclip_core::{sound::ClipSound, splice::CutMode, time::Ticks};
 use bareclip_media::{
     ExportPart, ExportReport, ExportRequest, MediaError, MediaInfo, SOUND_CHANNELS, SOUND_RATE,
-    SoundFile, SoundLabel, export_picture_only, join_picture_and_sound, same_file,
+    SoundFile, SoundLabel, claim_file, export_picture_only, join_picture_and_sound, same_file,
 };
 
 use crate::{plan::sound_labels, sink::VideoSink};
@@ -89,6 +89,7 @@ impl SoundFeed {
         while self.written < frame {
             let now = BLOCK_FRAMES.min((frame - self.written) as usize);
             self.mix.fill(now, &mut self.buses);
+            check_sound(&mut self.mix)?;
             for (track, bus) in self.buses.iter_mut().enumerate() {
                 writer.write_sound(track, bus)?;
                 bus.clear();
@@ -97,6 +98,16 @@ impl SoundFeed {
         }
         Ok(())
     }
+}
+
+/// Stops an export whose sound couldn't be read, which would otherwise be saved as silence.
+fn check_sound(mix: &mut TimelineMix) -> Result<(), MediaError> {
+    mix.take_lost_sound().map_or(Ok(()), |problem| {
+        let problem = problem.trim_end_matches('.');
+        Err(MediaError::Render(format!(
+            "{problem}. If the file has moved, put it back. If not, mute or remove its clip. Then export again."
+        )))
+    })
 }
 
 /// A temporary file next to the finished one. It stays there so it can be moved rather than copied.
@@ -136,6 +147,7 @@ fn write_sound_file(
         }
         let now = BLOCK_FRAMES.min((total - written) as usize);
         mix.fill(now, &mut buses);
+        check_sound(&mut mix)?;
         for (track, bus) in buses.iter_mut().enumerate() {
             debug_assert_eq!(bus.len(), now * SOUND_CHANNELS);
             file.write(track, bus)?;
@@ -172,7 +184,7 @@ pub fn export_sound_only(
         return Err(MediaError::SameInputAndOutput);
     }
     // A file half written is no use to anyone, so it only gets its name once it is finished.
-    let working = working_file(output, "working.m4a");
+    let (working, _) = claim_file(&working_file(output, "working.m4a"))?;
     let _cleanup = Cleanup(vec![working.clone()]);
     write_sound_file(plan, &working, length, cancel, progress)?;
     std::fs::rename(&working, output)?;
@@ -207,9 +219,13 @@ pub fn export_with_new_sound(
         || "mp4".to_owned(),
         |ext| ext.to_string_lossy().into_owned(),
     );
-    let picture = working_file(&request.output, &format!("picture.{extension}"));
-    let sound = working_file(&request.output, "sound.m4a");
-    let _cleanup = Cleanup(vec![picture.clone(), sound.clone()]);
+    let (picture, _) = claim_file(&working_file(
+        &request.output,
+        &format!("picture.{extension}"),
+    ))?;
+    let mut cleanup = Cleanup(vec![picture.clone()]);
+    let (sound, _) = claim_file(&working_file(&request.output, "sound.m4a"))?;
+    cleanup.0.push(sound.clone());
 
     let picture_request = ExportRequest {
         output: picture.clone(),

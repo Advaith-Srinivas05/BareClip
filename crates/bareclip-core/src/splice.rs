@@ -271,6 +271,7 @@ impl FrameIndex {
 
     fn plan_keyframe(&self, ranges: &[(i64, i64)]) -> Vec<Section> {
         let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut reached = i64::MAX;
         for &(start, end) in ranges {
             let Some(section_start) = self.frame_at(start) else {
                 continue;
@@ -290,13 +291,15 @@ impl FrameIndex {
             if first >= last {
                 continue;
             }
-            // Growing outward can make two sections overlap.
+            // Growing outward can make a section overlap the one it carries on from. One that goes
+            // back to earlier footage is a repeat, and has to be shown again.
             match spans.last_mut() {
-                Some(previous) if (previous.0..=previous.1).contains(&first) => {
+                Some(previous) if start >= reached && first <= previous.1 => {
                     previous.1 = previous.1.max(last);
                 }
                 _ => spans.push((first, last)),
             }
+            reached = end;
         }
 
         spans
@@ -690,6 +693,67 @@ mod tests {
 
         assert_eq!(plan.sections.len(), 1);
         assert_eq!(plan.sections[0].pieces, [Piece::Copy { first: 0, end: 10 }]);
+    }
+
+    fn copies(plan: &CutPlan) -> Vec<(usize, usize)> {
+        plan.sections
+            .iter()
+            .flat_map(|section| &section.pieces)
+            .map(|piece| match *piece {
+                Piece::Copy { first, end } => (first, end),
+                Piece::Encode { .. } => panic!("keyframe cuts never encode"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keyframe_mode_shows_repeated_footage_again() {
+        let index = simple(30, 10);
+        for (ranges, wanted) in [
+            // The same section twice, and three times.
+            (vec![(0, 300), (0, 300)], vec![(0, 30), (0, 30)]),
+            (
+                vec![(100, 200), (100, 200), (100, 200)],
+                vec![(10, 20), (10, 20), (10, 20)],
+            ),
+            // Going back over the end of the one before.
+            (vec![(0, 200), (150, 300)], vec![(0, 20), (10, 30)]),
+            // Playing a bit of the one before again.
+            (vec![(0, 300), (110, 120)], vec![(0, 30), (10, 20)]),
+            // Two halves of one stretch between keyframes, swapped.
+            (vec![(50, 100), (0, 50)], vec![(0, 10), (0, 10)]),
+        ] {
+            let plan = index.plan(&ranges, CutMode::Keyframe);
+
+            assert_eq!(copies(&plan), wanted, "{ranges:?}");
+            assert_eq!(
+                plan.copied_frames,
+                wanted.iter().map(|(first, end)| end - first).sum::<usize>()
+            );
+        }
+    }
+
+    #[test]
+    fn keyframe_mode_copies_footage_that_carries_on_only_once() {
+        let index = simple(30, 10);
+        for (ranges, wanted) in [
+            // Split between keyframes, and on one.
+            (vec![(0, 150), (150, 300)], vec![(0, 30)]),
+            (vec![(0, 100), (100, 300)], vec![(0, 30)]),
+            // Split into three inside one stretch between keyframes.
+            (vec![(10, 40), (40, 60), (60, 90)], vec![(0, 10)]),
+            // Carries on, then starts again, and carries on from there.
+            (
+                vec![(0, 50), (50, 100), (0, 50), (50, 100)],
+                vec![(0, 10), (0, 10)],
+            ),
+            // A later section with whole stretches left out before it.
+            (vec![(0, 50), (250, 300)], vec![(0, 10), (20, 30)]),
+        ] {
+            let plan = index.plan(&ranges, CutMode::Keyframe);
+
+            assert_eq!(copies(&plan), wanted, "{ranges:?}");
+        }
     }
 
     #[test]

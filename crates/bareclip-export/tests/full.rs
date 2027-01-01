@@ -2004,6 +2004,165 @@ fn saving_sound_refuses_nothing_to_hear_and_overwriting_its_source() {
     ));
 }
 
+/// A song big enough that it is still being read while the export runs.
+fn long_song(name: &str) -> PathBuf {
+    let mut args = to_strings(&["-f", "lavfi", "-i"]);
+    args.push(tone(1000, 4));
+    args.extend(to_strings(&["-ac", "2"]));
+    clip(name, &args)
+}
+
+/// Runs each kind of export that mixes sound over a file that is already there. `during` is called
+/// with how far the mixing part has got.
+fn export_each_way(
+    name: &str,
+    song: &Path,
+    during: &dyn Fn(f32),
+) -> Vec<(PathBuf, Result<(), MediaError>)> {
+    let video = large_clip();
+    let plan = one_mix(vec![clip_span(song, 0.0, 0.0, 4.0, Bus::All(0))]);
+    let go = AtomicBool::new(false);
+    let target = |kind: &str, extension: &str| {
+        let path = output_path(&format!("{name}-{kind}"), extension);
+        std::fs::write(&path, "earlier").expect("it can be written");
+        path
+    };
+
+    let alone = target("alone", "m4a");
+    let alone_result = export_sound_only(&plan, &alone, &go, during).map(|_| ());
+
+    let copied = ExportRequest {
+        output: target("copied", "mp4"),
+        parts: vec![part(&video, 0.0, 4.0, 0.0)],
+        mode: CutMode::FrameExact,
+    };
+    let copied_result = export_with_new_sound(&copied, &plan, &go, &|fraction| {
+        // The first four fifths go on the picture.
+        during((fraction - 0.8) / 0.2);
+    })
+    .map(|_| ());
+
+    let mut redrawn = layered_request(
+        "unused",
+        vec![stretch(
+            0.0,
+            4.0,
+            vec![whole(&video, 1, 0.0, 4.0, Placement::default())],
+        )],
+        Vec::new(),
+    );
+    redrawn.output = target("redrawn", "mp4");
+    redrawn.sound = plan;
+    let redrawn_result = export_layered(&redrawn, &go, during).map(|_| ());
+
+    vec![
+        (alone, alone_result),
+        (copied.output, copied_result),
+        (redrawn.output, redrawn_result),
+    ]
+}
+
+/// Every export stopped, said which sound it was, and left only the file that was there before.
+fn assert_all_stopped(name: &str, song: &Path, results: Vec<(PathBuf, Result<(), MediaError>)>) {
+    let song = song.file_name().expect("it has a name").to_string_lossy();
+    for (output, result) in results {
+        let error = result.expect_err("the export stops").to_string();
+        assert!(error.contains(&*song), "{error}");
+        // The file may be there and still be no use, so putting it back can't be the only advice.
+        assert!(error.contains("mute or remove its clip"), "{error}");
+        let kept = std::fs::read(&output).expect("the earlier file is still there");
+        assert_eq!(kept, b"earlier", "{}", output.display());
+    }
+    let left = std::fs::read_dir(output_dir())
+        .expect("the folder can be read")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains(name))
+        .count();
+    assert_eq!(left, 3, "only the earlier files are left");
+}
+
+#[test]
+fn a_missing_sound_file_stops_every_kind_of_export() {
+    let song = Path::new("gone/no-such-song.wav");
+
+    let results = export_each_way("sound-missing", song, &|_| {});
+
+    assert_all_stopped("sound-missing", song, results);
+}
+
+#[test]
+fn a_sound_file_that_breaks_part_way_stops_every_kind_of_export() {
+    let song = long_song("breaking-song.wav");
+    let lock = Mutex::new(None);
+    let results = export_each_way("sound-breaks", &song, &|fraction| {
+        let mut lock = lock.lock().expect("nothing failed while holding it");
+        if fraction >= 1.0 {
+            *lock = None;
+        } else if fraction > 0.0 && lock.is_none() {
+            // Windows refuses to read a locked file, as it does one on a lost drive.
+            let file = std::fs::File::open(&song).expect("it opens");
+            file.lock().expect("it locks");
+            *lock = Some(file);
+        } else if fraction <= 0.0 {
+            *lock = None;
+        }
+    });
+
+    assert_all_stopped("sound-breaks", &song, results);
+}
+
+#[test]
+fn a_sound_track_with_no_decoder_stops_every_kind_of_export() {
+    let mut args = to_strings(&["-f", "lavfi", "-i"]);
+    args.push(tone(1000, 4));
+    args.extend(to_strings(&["-c:a", "ac3"]));
+    let song = clip("undecodable-song.mkv", &args);
+    let mut bytes = std::fs::read(&song).expect("it can be read");
+    let at = bytes
+        .windows(5)
+        .position(|bytes| bytes == b"A_AC3")
+        .expect("the file names its format");
+    bytes[at..at + 5].copy_from_slice(b"A_XYZ");
+    std::fs::write(&song, bytes).expect("it can be written");
+
+    let results = export_each_way("sound-undecodable", &song, &|_| {});
+
+    assert_all_stopped("sound-undecodable", &song, results);
+}
+
+#[test]
+fn a_sound_file_shorter_than_its_clip_still_exports_every_way() {
+    let mut args = to_strings(&["-f", "lavfi", "-i"]);
+    args.push(tone(1000, 3));
+    let song = clip("short-song.wav", &args);
+
+    for (output, result) in export_each_way("sound-short", &song, &|_| {}) {
+        result.expect("it exports");
+        let sound = decode_audio(&output);
+        assert!(level_between(&sound[0], 0.5, 2.5) > 0.05);
+        assert!(level_between(&sound[0], 3.2, 3.8) < 0.001);
+    }
+}
+
+#[test]
+fn sound_that_changes_part_way_exports_whole_every_way() {
+    for (name, sounds) in [
+        ("sound-channels", [("5.1", 48_000), ("stereo", 48_000)]),
+        ("sound-rate", [("stereo", 48_000), ("stereo", 44_100)]),
+    ] {
+        let song = changing_sound_ts("aac", sounds);
+
+        for (output, result) in export_each_way(name, &song, &|_| {}) {
+            result.expect("it exports");
+            let starts = beep_times(&decode_audio(&output)[0]);
+            assert_eq!(starts.len(), 4, "{name}: {starts:?}");
+            for (found, wanted) in starts.iter().zip([0.0, 1.0, 2.0, 3.0]) {
+                assert!((found - wanted).abs() < 0.05, "{name}: {starts:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn cancelling_a_sound_export_leaves_nothing_behind() {
     let output = output_path("sound-cancelled", "m4a");

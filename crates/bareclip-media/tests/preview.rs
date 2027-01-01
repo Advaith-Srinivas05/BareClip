@@ -250,6 +250,71 @@ fn audio_raised_to_a_higher_rate_joins_up_and_stays_in_time() {
     }
 }
 
+/// Where each beep starts, in seconds, put together from blocks at their own places.
+fn beep_starts(chunks: &[AudioChunk], rate: u32) -> Vec<f64> {
+    let mut heard = vec![0.0f32; rate as usize * 6];
+    for chunk in chunks {
+        for (offset, frame) in chunk.samples.chunks(2).enumerate() {
+            if let Ok(place) = usize::try_from(chunk.start_frame + offset as i64) {
+                heard[place] = frame[0];
+            }
+        }
+    }
+    let mut starts: Vec<f64> = Vec::new();
+    for (place, sample) in heard.iter().enumerate() {
+        let time = place as f64 / f64::from(rate);
+        if sample.abs() > 0.05 && starts.last().is_none_or(|last| time - last > 0.5) {
+            starts.push(time);
+        }
+    }
+    starts
+}
+
+#[test]
+fn sound_that_changes_part_way_carries_on_in_time() {
+    for sounds in [
+        [("5.1", 48_000), ("stereo", 48_000)],
+        [("stereo", 48_000), ("5.1", 48_000)],
+        [("stereo", 48_000), ("stereo", 44_100)],
+        [("mono", 44_100), ("5.1", 48_000)],
+    ] {
+        let input = changing_sound_ts("aac", sounds);
+        for rate in [48_000, 44_100] {
+            let mut preview = AudioPreview::open(&input, rate).expect("the audio opens");
+
+            let starts = beep_starts(&all_chunks(&mut preview), rate);
+
+            assert_eq!(starts.len(), 4, "{sounds:?} at {rate}: {starts:?}");
+            // The file itself has its first half 0.02 s late, because a time can't be below zero.
+            for (found, wanted) in starts.iter().zip([starts[0], starts[0] + 1.0, 2.0, 3.0]) {
+                assert!(
+                    (found - wanted).abs() < 0.005,
+                    "{sounds:?} at {rate}: {starts:?}"
+                );
+            }
+            assert!(starts[0] < 0.03, "{sounds:?} at {rate}: {starts:?}");
+        }
+    }
+}
+
+#[test]
+fn no_sound_goes_missing_where_it_changes() {
+    // This format keeps every sample, so its two halves meet exactly.
+    let input = changing_sound_ts("s302m", [("stereo", 48_000), ("5.1", 48_000)]);
+    let mut preview = AudioPreview::open(&input, 44_100).expect("the audio opens");
+
+    let chunks = all_chunks(&mut preview);
+
+    for pair in chunks.windows(2) {
+        let end = pair[0].start_frame + (pair[0].samples.len() / 2) as i64;
+        let gap = pair[1].start_frame - end;
+        assert!(gap.abs() <= 2, "a gap of {gap} frames at frame {end}");
+    }
+    let frames: usize = chunks.iter().map(|chunk| chunk.samples.len() / 2).sum();
+    let seconds = frames as f64 / 44_100.0;
+    assert!((seconds - 4.0).abs() < 0.01, "lasted {seconds}s");
+}
+
 #[test]
 fn audio_seeking_lands_at_the_right_time() {
     let mut preview = AudioPreview::open(&h264_mp4(), 48_000).expect("the audio opens");

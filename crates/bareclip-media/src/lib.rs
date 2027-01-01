@@ -25,8 +25,8 @@ pub use details::{
 pub use encoders::{ChipMaker, SKIP_VARIABLE as SKIP_ENCODERS_VARIABLE, follow_chip};
 pub use error::MediaError;
 pub use export::{
-    ExportPart, ExportReport, ExportRequest, can_write_gaps, export, export_picture_only,
-    plan_export, same_file,
+    ExportPart, ExportReport, ExportRequest, can_write_gaps, claim_file, export,
+    export_picture_only, plan_export, same_file,
 };
 pub use full::{
     DecodedPicture, PictureReader, Quality, SOUND_CHANNELS, SOUND_RATE, SoundLabel, VideoFormat,
@@ -43,7 +43,7 @@ pub use probe::{AudioInfo, MediaInfo, VideoInfo, join_problem, probe, scan_frame
 pub use remux::{SoundFile, join_picture_and_sound};
 pub use resample::RateChange;
 pub use screen::{BgraConverter, ScreenPicture};
-pub use sound_cut::{SoundCut, cut_sound};
+pub use sound_cut::{SoundCut, can_cut_sound_into, cut_sound};
 pub use still::{read_cover, read_still};
 pub use strip::{SoundShape, StripPicture, picture_spacing, read_sound_shape, read_strip_pictures};
 pub use turn::Orientation;

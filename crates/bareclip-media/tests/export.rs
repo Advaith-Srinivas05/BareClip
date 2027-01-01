@@ -13,7 +13,7 @@ use bareclip_core::{
     timeline::MediaId,
     tracks::{TrackTarget, Tracks},
 };
-use bareclip_media::{ExportPart, ExportRequest, MediaError, export, probe};
+use bareclip_media::{ExportPart, ExportRequest, MediaError, export, plan_export, probe};
 use common::*;
 
 fn expected(frames: std::ops::Range<u32>) -> Vec<u32> {
@@ -574,6 +574,106 @@ fn the_same_footage_can_appear_twice() {
     let mut wanted = expected(30..60);
     wanted.extend(30..60);
     assert_eq!(numbers(&decode_video(&output)), wanted);
+}
+
+/// Checks the finished file's frames, their pace, and that the plan made beforehand told the truth.
+fn check_repeats(name: &str, input: &Path, mode: CutMode, ranges: &[(f64, f64)], wanted: &[u32]) {
+    let extension = input.extension().expect("it has one").to_string_lossy();
+    let output = output_path(name, &extension);
+    let ranges: Vec<_> = ranges.iter().map(|&(from, to)| range(from, to)).collect();
+    let time_base = probe(input).expect("it opens").video.time_base;
+    let plan = plan_export(&index_of(input), &ranges, time_base, CutMode::Keyframe);
+
+    let report = run_export(input, &output, ranges, mode);
+
+    let frames = decode_video(&output);
+    assert_eq!(numbers(&frames), wanted, "{name}");
+    assert_eq!(report.mode_used, CutMode::Keyframe);
+    assert_eq!(report.copied_frames, wanted.len());
+    assert_eq!(plan.copied_frames, wanted.len());
+    for pair in frames.windows(2) {
+        let gap = pair[1].seconds - pair[0].seconds;
+        assert!((gap - 1.0 / FPS as f64).abs() < 0.002, "gap of {gap}s");
+    }
+    let length = wanted.len() as f64 / FPS as f64;
+    let found = probe(&output).expect("it opens").duration.as_seconds();
+    assert!((found - length).abs() < 0.1, "{name} runs for {found}s");
+}
+
+fn joined(runs: &[std::ops::Range<u32>]) -> Vec<u32> {
+    runs.iter().cloned().flatten().collect()
+}
+
+#[test]
+fn keyframe_cuts_play_repeated_footage_again_in_sound_and_picture() {
+    let input = h264_mp4();
+    for (name, ranges, wanted) in [
+        (
+            "keyframe-twice",
+            &[(1.0, 3.0), (1.0, 3.0)][..],
+            joined(&[30..90, 30..90]),
+        ),
+        (
+            "keyframe-thrice",
+            &[(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)],
+            joined(&[0..30, 0..30, 0..30]),
+        ),
+        (
+            "keyframe-partly-again",
+            &[(0.0, 3.0), (1.5, 4.0)],
+            joined(&[0..90, 30..120]),
+        ),
+        (
+            "keyframe-swapped",
+            &[(2.5, 3.0), (2.0, 2.5)],
+            joined(&[60..90, 60..90]),
+        ),
+        (
+            "keyframe-split",
+            &[(1.0, 1.5), (1.5, 2.2), (2.2, 3.0)],
+            expected(30..90),
+        ),
+    ] {
+        check_repeats(name, &input, CutMode::Keyframe, ranges, &wanted);
+
+        let output = output_dir().join(format!("out-{name}.mp4"));
+        assert_beeps_match_picture(&output);
+        let sound = &decode_audio(&output)[0];
+        let length = wanted.len() as f64 / FPS as f64;
+        assert!((sound.seconds - length).abs() < 0.1, "{}", sound.seconds);
+    }
+}
+
+#[test]
+fn a_repeat_with_frames_stored_out_of_order_plays_again_too() {
+    check_repeats(
+        "keyframe-twice-bframes",
+        &b_frames_two_tracks_mkv(),
+        CutMode::Keyframe,
+        &[(2.2, 4.2), (2.2, 4.2)],
+        &joined(&[66..132, 66..132]),
+    );
+}
+
+#[test]
+fn a_format_that_falls_back_to_keyframe_cuts_plays_a_repeat_again() {
+    let input = mpeg4_mkv();
+    let output = output_path("mpeg4-twice", "mkv");
+
+    let report = run_export(
+        &input,
+        &output,
+        vec![range(2.5, 5.0), range(2.5, 5.0)],
+        CutMode::FrameExact,
+    );
+
+    assert_eq!(report.mode_used, CutMode::Keyframe);
+    let frames = numbers(&decode_video(&output));
+    let half = frames.len() / 2;
+    assert_eq!(frames[..half], frames[half..], "{frames:?}");
+    assert_eq!(report.copied_frames, frames.len());
+    let once = probe(&output).expect("it opens").duration.as_seconds() / 2.0;
+    assert!((once - half as f64 / FPS as f64).abs() < 0.1, "{once}");
 }
 
 #[test]
