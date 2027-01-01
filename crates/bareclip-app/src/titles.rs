@@ -1205,7 +1205,7 @@ impl Editor {
             let moving = hover
                 .moving
                 .get_or_insert_with(|| MovingTitle::prepare(&title, canvas, None));
-            let frame = moving.frame(stage);
+            let (frame, scale) = moving.frame(stage);
             let size = (frame.width, frame.height);
             let image = egui::ColorImage::from_rgba_premultiplied(
                 [frame.width as usize, frame.height as usize],
@@ -1218,7 +1218,7 @@ impl Editor {
                         Some(ctx.load_texture("title-card-moving", image, TextureOptions::LINEAR));
                 }
             }
-            Some((size, moving.scale_for(size)))
+            Some((size, scale))
         } else {
             None
         };

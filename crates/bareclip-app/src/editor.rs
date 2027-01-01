@@ -870,8 +870,8 @@ pub struct Editor {
     timeline_open: bool,
     /// The logo on the empty stage, and which theme it was loaded for.
     logo: Option<(bool, TextureHandle)>,
-    /// The logo in the top strip, and the theme and shrinking it was loaded with.
-    strip_logo: Option<(bool, usize, TextureHandle)>,
+    /// The logo in the top strip, and the theme and pixels per point it was loaded for.
+    strip_logo: Option<(bool, f32, TextureHandle)>,
     loaded_fallbacks: Vec<&'static str>,
     /// How the window's size shapes the screen, and whether panels floated last frame.
     fit: Fit,
@@ -3610,24 +3610,25 @@ impl Editor {
     /// so it is shrunk to about its size on screen, or its thin lines would break up.
     fn strip_logo(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
         let dark = ctx.global_style().visuals.dark_mode;
+        let pixels_per_point = ctx.pixels_per_point();
+        if let Some((loaded_for, loaded_pixels, logo)) = &self.strip_logo
+            && *loaded_for == dark
+            && *loaded_pixels == pixels_per_point
+        {
+            return Some(logo.clone());
+        }
         let bytes = if dark {
             SMALL_LOGO_DARK
         } else {
             SMALL_LOGO_LIGHT
         };
         let icon = eframe::icon_data::from_png_bytes(bytes).ok()?;
-        let wanted = STRIP_LOGO_HEIGHT * ctx.pixels_per_point();
+        let wanted = STRIP_LOGO_HEIGHT * pixels_per_point;
         let factor = ((icon.height as f32 / wanted).floor() as usize).max(1);
-        if let Some((loaded_for, loaded_factor, logo)) = &self.strip_logo
-            && *loaded_for == dark
-            && *loaded_factor == factor
-        {
-            return Some(logo.clone());
-        }
         let size = [icon.width as usize, icon.height as usize];
         let image = shrunk_image(&icon.rgba, size, factor);
         let logo = ctx.load_texture("strip-logo", image, TextureOptions::LINEAR);
-        self.strip_logo = Some((dark, factor, logo.clone()));
+        self.strip_logo = Some((dark, pixels_per_point, logo.clone()));
         Some(logo)
     }
 
@@ -13151,8 +13152,20 @@ mod tests {
         ctx.set_theme(egui::Theme::Light);
         run_frame(&ctx, &mut editor, vec![]);
         run_frame(&ctx, &mut editor, vec![]);
-        let (dark, ..) = editor.strip_logo.clone().expect("the logo is loaded");
+        let (dark, _, light) = editor.strip_logo.clone().expect("the logo is loaded");
         assert!(!dark);
+
+        ctx.set_pixels_per_point(2.0);
+        run_frame(&ctx, &mut editor, vec![]);
+        run_frame(&ctx, &mut editor, vec![]);
+        let (.., sharper) = editor.strip_logo.clone().expect("the logo is loaded");
+        assert!(
+            sharper.size_vec2().y >= light.size_vec2().y * 1.5,
+            "a sharper screen gets a bigger picture of it"
+        );
+        run_frame(&ctx, &mut editor, vec![]);
+        let (.., kept) = editor.strip_logo.clone().expect("the logo is loaded");
+        assert_eq!(kept.id(), sharper.id(), "it isn't loaded again");
         ctx.set_theme(egui::Theme::Dark);
     }
 

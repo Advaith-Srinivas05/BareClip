@@ -1700,6 +1700,7 @@ pub(crate) fn draw_art_title(title: &Title, art: &Art, canvas: (u32, u32)) -> Ti
     let shrink = f64::from(drawn_shrink(title, entry, canvas, 1.0));
     TitleDrawing {
         scale: scale_for_pixels((picture.width, picture.height), canvas, shrink),
+        shrink,
         picture,
         font_missing: false,
         logo_spot: None,

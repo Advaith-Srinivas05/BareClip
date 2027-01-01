@@ -597,7 +597,7 @@ impl Editor {
         let moving = hover
             .moving
             .get_or_insert_with(|| MovingTitle::prepare(&title, canvas, None));
-        let picture = moving.frame(stage);
+        let (picture, _) = moving.frame(stage);
         let image = egui::ColorImage::from_rgba_premultiplied(
             [picture.width as usize, picture.height as usize],
             &picture.rgba,

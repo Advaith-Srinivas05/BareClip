@@ -39,6 +39,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shadcn-egui-core = "0.7"
 shadcn-egui-icons-lucide = "0.7"
+# Which language Windows is in. Already part of the build through the font engine.
+sys-locale = "0.3"
 # Draws the library's shapes. Already part of the build through the font engine.
 zeno = "0.3.3"
 wgpu = "30"

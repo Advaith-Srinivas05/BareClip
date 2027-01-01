@@ -22,7 +22,8 @@ struct Holder {
     title: Title,
     canvas: (u32, u32),
     moving: MovingTitle,
-    drawn: Option<(u64, Arc<StillPicture>)>,
+    /// The moment last drawn, its picture and the scale that shows it right.
+    drawn: Option<(u64, Arc<StillPicture>, i32)>,
 }
 
 /// How far into a clip a moment is, and how long the clip is, in seconds.
@@ -106,18 +107,21 @@ impl TitleFrames {
                 let Some(holder) = self.holders.get_mut(&clip.media) else {
                     continue;
                 };
-                let picture = match &holder.drawn {
-                    Some((drawn_key, picture)) if *drawn_key == key => picture.clone(),
+                let (picture, scale) = match &holder.drawn {
+                    Some((drawn_key, picture, scale)) if *drawn_key == key => {
+                        (picture.clone(), *scale)
+                    }
                     _ => {
-                        let picture = Arc::new(holder.moving.frame(stage));
-                        holder.drawn = Some((key, picture.clone()));
+                        let (picture, scale) = holder.moving.frame(stage);
+                        let picture = Arc::new(picture);
+                        holder.drawn = Some((key, picture.clone(), scale));
                         drew = true;
-                        picture
+                        (picture, scale)
                     }
                 };
                 let size = (picture.width, picture.height);
                 let rest = Placement {
-                    scale: holder.moving.scale_for(size),
+                    scale,
                     ..clip.placement
                 };
                 clip.placement = pose.on(rest, size, canvas);
@@ -235,6 +239,33 @@ mod tests {
         assert!(!drew);
         assert_eq!(stack[0].placement, rest);
         assert!(frames.holders.is_empty());
+    }
+
+    #[test]
+    fn a_word_or_two_of_a_very_long_title_shows_at_its_real_size() {
+        for style in [TitleStyle::Rapid, TitleStyle::Typewriter] {
+            let (mut stack, mut titles) = stack_with(style);
+            let media = stack[0].media;
+            // Far too wide to draw at its real size, unlike the little of it that shows here.
+            titles.get_mut(&media).expect("it is there").text = "Wide ".repeat(300);
+            let mut frames = TitleFrames::default();
+            frames.pose_stack(
+                &mut stack,
+                Ticks::from_seconds(0.02),
+                CANVAS,
+                &titles,
+                &rest_size,
+                None,
+            );
+            let size = frames.shown_size(media).expect("it is moving");
+            let shown = stack[0].placement.rect(size, CANVAS);
+            assert!(
+                (shown.width - size.0 as f32).abs() < 1.0,
+                "{style:?} drew {} pixels and shows them {} wide",
+                size.0,
+                shown.width
+            );
+        }
     }
 
     #[test]

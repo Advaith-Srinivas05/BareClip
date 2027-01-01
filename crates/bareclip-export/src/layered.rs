@@ -137,7 +137,8 @@ struct ShownTitle {
     moving: Option<bareclip_text::MovingTitle>,
     title: Title,
     logo: Option<StillPicture>,
-    frame: Option<(u64, StillPicture)>,
+    /// The moment last drawn, its picture and the scale that shows it right.
+    frame: Option<(u64, StillPicture, i32)>,
     /// Where it goes at the frame being made, and whether that's on its moving picture.
     place: Placement,
     on_frame: bool,
@@ -178,13 +179,13 @@ impl ShownTitle {
                 bareclip_text::MovingTitle::prepare(&self.title, canvas, self.logo.as_ref())
             });
             if self.frame.as_ref().is_none_or(|frame| frame.0 != key) {
-                self.frame = Some((key, moving.frame(stage)));
+                let (picture, scale) = moving.frame(stage);
+                self.frame = Some((key, picture, scale));
             }
-            let picture = self.frame.as_ref().map(|frame| &frame.1);
-            if let Some(picture) = picture {
+            if let Some((_, picture, scale)) = &self.frame {
                 let size = (picture.width, picture.height);
                 let rest = Placement {
-                    scale: moving.scale_for(size),
+                    scale: *scale,
                     ..self.rest_place
                 };
                 self.place = pose.on(rest, size, canvas);
@@ -202,7 +203,7 @@ impl ShownTitle {
 
     fn picture(&self) -> &StillPicture {
         match &self.frame {
-            Some((_, picture)) if self.on_frame => picture,
+            Some((_, picture, _)) if self.on_frame => picture,
             _ => &self.rest,
         }
     }
@@ -589,6 +590,29 @@ mod tests {
 
         assert_eq!(clip.source_time(seconds(11.0)), seconds(5.0));
         assert_eq!(clip.end(), seconds(12.0));
+    }
+
+    #[test]
+    fn a_word_or_two_of_a_very_long_title_is_exported_at_its_real_size() {
+        use bareclip_core::title::TitleStyle;
+        let canvas = (1280, 720);
+        for style in [TitleStyle::Rapid, TitleStyle::Typewriter] {
+            // Far too wide to draw at its real size, unlike the little of it that shows here.
+            let title = Title {
+                text: "Wide ".repeat(300),
+                ..Title::in_style(style)
+            };
+            let mut shown = ShownTitle::new(&title, Placement::default(), canvas);
+            shown.advance(0.02, 5.0, canvas);
+            let size = (shown.picture().width, shown.picture().height);
+            let rect = shown.place.rect(size, canvas);
+            assert!(
+                (rect.width - size.0 as f32).abs() < 1.0,
+                "{style:?} drew {} pixels and shows them {} wide",
+                size.0,
+                rect.width
+            );
+        }
     }
 
     #[test]

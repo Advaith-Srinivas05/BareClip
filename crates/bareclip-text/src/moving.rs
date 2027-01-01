@@ -13,8 +13,9 @@ use cosmic_text::Color;
 use crate::{
     art::MovingArt,
     draw::{
-        Area, Ink, LARGEST_SIDE, Paint, Plan, STARS, draw_title, draw_title_with_logo, font_for,
-        letter_pixels, plan_title, reach_past_words, star_at, word_colours,
+        Area, Ink, LARGEST_SIDE, Paint, Plan, STARS, TitleDrawing, draw_title,
+        draw_title_with_logo, font_for, letter_pixels, plan_title, reach_past_words, star_at,
+        word_colours,
     },
     fonts::{Engine, engine},
 };
@@ -487,15 +488,14 @@ impl MovingTitle {
         let motion = title.style.motion();
         let rest = draw_title_with_logo(title, canvas, logo);
         let rest_size = (rest.picture.width, rest.picture.height);
-        let shrink = Self::shrink_of(canvas, rest_size, rest.scale);
-        let pixels = letter_pixels(title, canvas) * shrink as f32;
+        let pixels = letter_pixels(title, canvas) * rest.shrink as f32;
         let mut moving = Self {
             title: title.clone(),
             motion,
             canvas,
             rest_size,
             frame_size: rest_size,
-            shrink,
+            shrink: rest.shrink,
             pixels,
             base: Vec::new(),
             boxes: Vec::new(),
@@ -519,12 +519,6 @@ impl MovingTitle {
         let plan = plan_title(&mut engine, title, &font, canvas, pixels);
         moving.lay_out_parts(&mut engine, &plan, logo);
         moving
-    }
-
-    /// How much smaller than its real size it was drawn.
-    fn shrink_of(canvas: (u32, u32), size: (u32, u32), scale: i32) -> f64 {
-        let at_real_size = scale_for_pixels(size, canvas, 1.0);
-        f64::from(at_real_size) / f64::from(scale.max(1))
     }
 
     #[allow(clippy::too_many_lines)] // It sets out every part of a title in one place.
@@ -731,27 +725,27 @@ impl MovingTitle {
         self.letters = letters;
     }
 
-    /// The scale that shows a picture of this size at the title's real size.
-    pub fn scale_for(&self, picture: (u32, u32)) -> i32 {
+    /// The picture for this moment, and the scale that shows it at the title's real size. Its size
+    /// can differ from the resting one, around the same middle.
+    pub fn frame(&self, stage: Stage) -> (StillPicture, i32) {
         if let Some(art) = &self.art {
-            return art.scale_for(picture);
+            let picture = art.frame(stage);
+            let scale = art.scale_for((picture.width, picture.height));
+            return (picture, scale);
         }
-        scale_for_pixels(picture, self.canvas, self.shrink)
-    }
-
-    /// The picture for this moment. Its size can differ from the resting one, around the same middle.
-    pub fn frame(&self, stage: Stage) -> StillPicture {
-        if let Some(art) = &self.art {
-            return art.frame(stage);
-        }
-        if self.motion.running == Running::Countdown {
-            return self.drawn_with(&TitleMotion::countdown_words(stage));
-        }
-        if self.motion.running == Running::WordByWord {
-            return self.one_word(stage);
-        }
-        if self.motion.letters == LetterMove::Typewriter {
-            return self.typewriter(stage);
+        // A few words can fit at their real size when all of them don't, so a title drawn again
+        // for each moment goes by the scale of that drawing.
+        let drawn_again = if self.motion.running == Running::Countdown {
+            Some(self.drawn_with(&TitleMotion::countdown_words(stage)))
+        } else if self.motion.running == Running::WordByWord {
+            Some(self.one_word(stage))
+        } else if self.motion.letters == LetterMove::Typewriter {
+            Some(self.typewriter(stage))
+        } else {
+            None
+        };
+        if let Some(drawing) = drawn_again {
+            return (drawing.picture, drawing.scale);
         }
         let (width, height) = (self.frame_size.0 as usize, self.frame_size.1 as usize);
         let size = (width, height);
@@ -773,17 +767,20 @@ impl MovingTitle {
             Finish::Fireworks => self.fireworks(&mut frame, size, stage),
             _ => {}
         }
-        StillPicture::new(self.frame_size.0, self.frame_size.1, frame)
+        (
+            StillPicture::new(self.frame_size.0, self.frame_size.1, frame),
+            scale_for_pixels(self.frame_size, self.canvas, self.shrink),
+        )
     }
 
     /// The title drawn with other words, for the styles whose words change.
-    fn drawn_with(&self, words: &str) -> StillPicture {
+    fn drawn_with(&self, words: &str) -> TitleDrawing {
         let mut title = self.title.clone();
         title.text = words.to_owned();
-        draw_title(&title, self.canvas).picture
+        draw_title(&title, self.canvas)
     }
 
-    fn one_word(&self, stage: Stage) -> StillPicture {
+    fn one_word(&self, stage: Stage) -> TitleDrawing {
         let words: Vec<&str> = self.title.text.split_whitespace().collect();
         if words.is_empty() {
             return self.drawn_with("");
@@ -793,23 +790,25 @@ impl MovingTitle {
     }
 
     /// The words typed so far, kept centred, with the cursor after them when it shows.
-    fn typewriter(&self, stage: Stage) -> StillPicture {
+    fn typewriter(&self, stage: Stage) -> TitleDrawing {
         let letters: Vec<char> = self.title.text.chars().collect();
         let (shown, cursor) = TitleMotion::typed(stage, letters.len());
         let typed: String = letters[..shown].iter().collect();
-        let mut picture = self.drawn_with(&typed);
+        let mut drawing = self.drawn_with(&typed);
         if !cursor {
-            return picture;
+            return drawing;
         }
+        let pixels = letter_pixels(&self.title, self.canvas) * drawing.shrink as f32;
+        let picture = &mut drawing.picture;
         let (width, height) = (picture.width as usize, picture.height as usize);
         let inked = |x: usize, y: usize| picture.rgba[(y * width + x) * 4 + 3] > 40;
         let right = (0..width)
             .rev()
             .find(|x| (0..height).any(|y| inked(*x, y)))
             .map_or(width as f32 / 2.0, |x| x as f32 + 1.0);
-        let thick = (self.pixels * 0.05).max(2.0);
-        let tall = self.pixels * 1.05;
-        let x = (right + self.pixels * 0.03).min(width as f32 - thick);
+        let thick = (pixels * 0.05).max(2.0);
+        let tall = pixels * 1.05;
+        let x = (right + pixels * 0.03).min(width as f32 - thick);
         let y = (height as f32 - tall) / 2.0;
         let colour = self.title.colour;
         for row in (y.max(0.0) as usize)..((y + tall) as usize).min(height) {
@@ -819,7 +818,7 @@ impl MovingTitle {
                 picture.rgba[at + 3] = 255;
             }
         }
-        picture
+        drawing
     }
 
     /// How far in the finish is: coming in, or going back out at the end.
@@ -1236,7 +1235,7 @@ mod tests {
     fn frame_at(style: TitleStyle, seconds: f32) -> StillPicture {
         let title = Title::in_style(style);
         let moving = MovingTitle::prepare(&title, CANVAS, None);
-        moving.frame(style.motion().stage(seconds, LENGTH))
+        moving.frame(style.motion().stage(seconds, LENGTH)).0
     }
 
     #[test]
@@ -1252,7 +1251,7 @@ mod tests {
             let motion = style.motion();
             for tenth in 0..=50 {
                 let stage = motion.stage(tenth as f32 / 10.0, LENGTH);
-                let frame = moving.frame(stage);
+                let (frame, _) = moving.frame(stage);
                 assert_eq!(
                     frame.rgba.len(),
                     (frame.width * frame.height * 4) as usize,
@@ -1262,8 +1261,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_moving_title_ends_up_covering_as_much_as_its_resting_picture() {
+    /// Calls it with every style that settles to its resting picture, as it has settled and at rest.
+    fn each_settled(change: impl Fn(&mut Title), check: impl Fn(TitleStyle, [StillPicture; 2])) {
         for style in every_moving_style() {
             let motion = style.motion();
             if matches!(
@@ -1274,18 +1273,51 @@ mod tests {
             {
                 continue;
             }
-            let title = Title::in_style(style);
+            let mut title = Title::in_style(style);
+            change(&mut title);
             let moving = MovingTitle::prepare(&title, CANVAS, None);
-            let settled = moving.frame(motion.stage(LENGTH / 2.0, LENGTH));
-            let rest = draw_title(&title, CANVAS);
-            let (got, want) = (solid_pixels(&settled), solid_pixels(&rest.picture));
-            let apart = got.abs_diff(want) as f32 / want.max(1) as f32;
-            // Outlines of neighbouring letters overlap differently when painted apart.
-            assert!(
-                apart < 0.08,
-                "{style:?} covers {got} at rest against {want}"
-            );
+            let (settled, _) = moving.frame(motion.stage(LENGTH / 2.0, LENGTH));
+            check(style, [settled, draw_title(&title, CANVAS).picture]);
         }
+    }
+
+    #[test]
+    fn a_moving_title_ends_up_covering_as_much_as_its_resting_picture() {
+        each_settled(
+            |_| {},
+            |style, pictures| {
+                let [got, want] = pictures.each_ref().map(solid_pixels);
+                let apart = got.abs_diff(want) as f32 / want.max(1) as f32;
+                // Outlines of neighbouring letters overlap differently when painted apart.
+                assert!(
+                    apart < 0.08,
+                    "{style:?} covers {got} at rest against {want}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn one_too_wide_to_draw_at_its_real_size_ends_up_as_big_as_its_resting_picture() {
+        each_settled(
+            |title| title.text = "Wide ".repeat(40),
+            |style, pictures| {
+                // How far it reaches, as a thin line can round to one pixel or two and is a big
+                // share of what small letters cover.
+                let [got, want] = pictures.each_ref().map(|picture| {
+                    let width = picture.width as usize;
+                    let inked = |x: usize, y: usize| picture.rgba[(y * width + x) * 4 + 3] > 128;
+                    let rows = 0..picture.height as usize;
+                    let across = (0..width).filter(|x| rows.clone().any(|y| inked(*x, y)));
+                    let down = rows.clone().filter(|y| (0..width).any(|x| inked(x, *y)));
+                    (across.count(), down.count())
+                });
+                assert!(
+                    got.0.abs_diff(want.0) <= want.0 / 50 && got.1.abs_diff(want.1) <= 2,
+                    "{style:?} reaches {got:?} at rest against {want:?}"
+                );
+            },
+        );
     }
 
     #[test]
@@ -1343,7 +1375,7 @@ mod tests {
         let title = Title::in_style(TitleStyle::Rating);
         let rest = draw_title(&title, CANVAS);
         let moving = MovingTitle::prepare(&title, CANVAS, None);
-        let frame = moving.frame(title.style.motion().stage(0.2, LENGTH));
+        let (frame, scale) = moving.frame(title.style.motion().stage(0.2, LENGTH));
         let placed = |size: (u32, u32), scale: i32| {
             Placement {
                 center_x: WHOLE / 3,
@@ -1355,10 +1387,7 @@ mod tests {
         };
         let rest_size = (rest.picture.width, rest.picture.height);
         let frame_size = (frame.width, frame.height);
-        let (a, b) = (
-            placed(rest_size, rest.scale),
-            placed(frame_size, moving.scale_for(frame_size)),
-        );
+        let (a, b) = (placed(rest_size, rest.scale), placed(frame_size, scale));
         assert!((a.x + a.width / 2.0 - b.x - b.width / 2.0).abs() < 1.0);
         assert!((b.width - frame_size.0 as f32).abs() < 1.0);
     }
@@ -1411,6 +1440,27 @@ mod tests {
             covered(&first) * 3 < covered(&all.picture),
             "only one word is written"
         );
+    }
+
+    #[test]
+    fn a_word_of_a_long_rapid_title_is_drawn_and_shown_like_a_title_of_its_own() {
+        let word = Title {
+            text: "Wide".to_owned(),
+            ..Title::in_style(TitleStyle::Rapid)
+        };
+        let long = Title {
+            text: "Wide ".repeat(300),
+            ..word.clone()
+        };
+        let moving = MovingTitle::prepare(&long, CANVAS, None);
+        let (picture, scale) = moving.frame(long.style.motion().stage(1.0, LENGTH));
+        let alone = draw_title(&word, CANVAS);
+        assert!(moving.shrink < 0.5, "all the words together don't fit");
+        assert_eq!(
+            (picture.width, picture.height, scale),
+            (alone.picture.width, alone.picture.height, alone.scale)
+        );
+        assert_eq!(picture.rgba, alone.picture.rgba);
     }
 
     #[test]
@@ -1504,7 +1554,7 @@ mod tests {
             let title = Title::in_style(*style);
             let moving = MovingTitle::prepare(&title, (640, 360), None);
             for (column, seconds) in moments.iter().enumerate() {
-                let picture = moving.frame(style.motion().stage(*seconds, LENGTH));
+                let (picture, _) = moving.frame(style.motion().stage(*seconds, LENGTH));
                 let shrink = (picture.width as f32 / cell_width as f32)
                     .max(picture.height as f32 / cell_height as f32)
                     .max(1.0);

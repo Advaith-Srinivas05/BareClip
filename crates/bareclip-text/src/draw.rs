@@ -57,6 +57,8 @@ pub struct TitleDrawing {
     pub picture: StillPicture,
     /// The scale that shows it at the size it was asked for.
     pub scale: i32,
+    /// How much smaller than its real size it was drawn, for one too big to draw at that.
+    pub(crate) shrink: f64,
     /// The title's font isn't on this PC, so another stood in for it.
     pub font_missing: bool,
     /// Where a logo goes, as left, top, width and height in shares of the picture.
@@ -1437,6 +1439,7 @@ pub fn draw_title_with_logo(
     if longest <= LARGEST_SIDE {
         return TitleDrawing {
             scale: scale_for_pixels((picture.width, picture.height), canvas, 1.0),
+            shrink: 1.0,
             picture,
             font_missing,
             logo_spot,
@@ -1454,6 +1457,7 @@ pub fn draw_title_with_logo(
     );
     TitleDrawing {
         scale: scale_for_pixels((picture.width, picture.height), canvas, shrink),
+        shrink,
         picture,
         font_missing,
         logo_spot,
@@ -1533,6 +1537,31 @@ mod tests {
                 assert!(covered_pixels(&drawing.picture) > 100, "{style:?}");
                 assert!(!drawing.font_missing, "{style:?}");
             }
+        }
+    }
+
+    #[test]
+    fn chinese_characters_take_the_shapes_of_the_pcs_language() {
+        for (language, font) in [
+            ("ja-JP", "Yu Gothic"),
+            ("ko-KR", "Malgun Gothic"),
+            ("zh-Hant-TW", "Microsoft JhengHei UI"),
+            ("zh-CN", "Microsoft YaHei UI"),
+            ("en-US", "Microsoft YaHei UI"),
+        ] {
+            if !has_font(font) {
+                eprintln!("skipped {language}, because {font} isn't on this PC");
+                continue;
+            }
+            let mut engine = Engine::new(language);
+            let words = lay_out(&mut engine, "\u{76f4}", DEFAULT_FONT, Setting::PLAIN, 40.0);
+            let run = words.buffer.layout_runs().next().expect("it is laid out");
+            let face = engine.system.db().face(run.glyphs[0].font_id);
+            let names = &face.expect("the font is known").families;
+            assert!(
+                names.iter().any(|(name, _)| name == font),
+                "{language} is drawn with {names:?}"
+            );
         }
     }
 
