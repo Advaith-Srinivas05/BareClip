@@ -2,17 +2,17 @@
 # processor as Rust builds for here.
 $ErrorActionPreference = 'Stop'
 
-$Tag = 'autobuild-2026-10-31-12-59'
+$Tag = 'autobuild-2026-12-31-12-43'
 $env:PATH = "$env:PATH;$env:USERPROFILE\.cargo\bin"
 $RustHost = (& rustc -vV) -match '^host: '
 if (-not $RustHost) { throw 'Rust is not installed. Get it from https://rustup.rs' }
 if ($RustHost -match 'aarch64') {
-    $Name = 'ffmpeg-n9.0.2-39-g7adfbe40dc-winarm64-lgpl-shared-9.0'
-    $Sha256 = '68664c6af3dc41384f983d5f6d33eb8cc7540eaced8c8d02fb0dd34ffbcdbbf6'
+    $Name = 'ffmpeg-n9.1-70-g8012bd6348-winarm64-lgpl-shared-9.1'
+    $Sha256 = '27fcc40eea87bc665a53b9447f34e33322fc0d212438fe50939d7bccfaa923f4'
 }
 else {
-    $Name = 'ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0'
-    $Sha256 = 'e907b01fa4783913151237e37df2a10fa97d99a1598a021bf59d4ae62ffed4c0'
+    $Name = 'ffmpeg-n9.1-70-g8012bd6348-win64-lgpl-shared-9.1'
+    $Sha256 = 'c673ee8c24b61fcbbd7dba23e7f18a30dd4087f995c728b647ad2e4f2faab6bb'
 }
 
 $Root = Split-Path -Parent $PSScriptRoot

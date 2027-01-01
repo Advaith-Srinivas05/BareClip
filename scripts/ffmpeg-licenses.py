@@ -6,7 +6,7 @@ BareClip ships a ready-made LGPL build of FFmpeg from FFmpeg-Builds/FFmpeg-Build
 dozens of other open-source libraries compiled into it, each under its own licence. This finds
 them the way BtbN's build does: it takes the switches the DLLs report they were built with, finds
 the build script providing each, and follows each script's dependencies, keeping only those its
-own test turns on for 64-bit Windows, LGPL shared, FFmpeg 9.0. It only reads those scripts as
+own test turns on for 64-bit Windows, LGPL shared, FFmpeg 9.1. It only reads those scripts as
 text and never runs them. Then it fetches every library's licence files at the exact version
 built, and writes them to assets/licenses/FFMPEG-LIBRARIES.txt.
 
@@ -29,8 +29,8 @@ FFMPEG = ROOT / "vendor" / "ffmpeg" / "bin" / "ffmpeg.exe"
 BUILDS = "https://github.com/FFmpeg-Builds/FFmpeg-Builds.git"
 
 # What BareClip's download is, as BtbN's scripts see it.
-SETTINGS = {"TARGET": "win64", "VARIANT": "lgpl-shared", "ADDINS_STR": "9.0"}
-FFMPEG_VERSION = 900
+SETTINGS = {"TARGET": "win64", "VARIANT": "lgpl-shared", "ADDINS_STR": "9.1"}
+FFMPEG_VERSION = 901
 
 # Build steps and parts of Windows, rather than libraries.
 NOT_LIBRARIES = {"base", "finalize", "enable", "schannel"}

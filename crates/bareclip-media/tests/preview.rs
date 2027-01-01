@@ -272,7 +272,8 @@ fn beep_starts(chunks: &[AudioChunk], rate: u32) -> Vec<f64> {
     let mut starts: Vec<f64> = Vec::new();
     for (place, sample) in heard.iter().enumerate() {
         let time = place as f64 / f64::from(rate);
-        if sample.abs() > 0.05 && starts.last().is_none_or(|last| time - last > 0.5) {
+        // An encoder can leave a faint echo just before a sudden sound, which isn't its start.
+        if sample.abs() > 0.2 && starts.last().is_none_or(|last| time - last > 0.5) {
             starts.push(time);
         }
     }
