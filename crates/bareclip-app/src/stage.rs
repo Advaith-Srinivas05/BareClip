@@ -19,7 +19,9 @@ use bareclip_core::{
 use eframe::egui::{self, CursorIcon, Pos2, Rect, Sense, Shape, Slider, Stroke, pos2, vec2};
 
 use crate::{
-    components::{ActionButton, ColourSwatch, IconButton, Kind, MenuItem, SwitchRow},
+    components::{
+        ActionButton, ColourSwatch, IconButton, Kind, MenuItem, SwitchRow, colour32, style_slider,
+    },
     icons, text,
     theme::Palette,
 };
@@ -379,14 +381,14 @@ fn bearing(shown: &Shown, x: f64, y: f64) -> f64 {
 }
 
 /// A clip turned by the rotate handle: by however far the pointer has gone around its middle since
-/// the drag began, snapping to each eighth of a turn. Says if it snapped.
+/// the drag began, snapping to each eighth of a turn.
 fn rotated(
     start: Placement,
     size: (u32, u32),
     canvas: (u32, u32),
     from: (f64, f64),
     pointer: (f64, f64),
-) -> (Placement, bool) {
+) -> Placement {
     let shown = Shown::of(start, size, canvas);
     let by = bearing(&shown, pointer.0, pointer.1) - bearing(&shown, from.0, from.1);
     let wanted = (f64::from(start.rotation) + by).round() as i32;
@@ -394,13 +396,10 @@ fn rotated(
     let nearest = ((wanted + EIGHTH_TURN / 2) / EIGHTH_TURN) * EIGHTH_TURN;
     let snapped = (wanted - nearest).abs() <= ROTATION_SNAP;
     let rotation = if snapped { nearest } else { wanted };
-    (
-        Placement {
-            rotation: rotation.rem_euclid(FULL_TURN),
-            ..start
-        },
-        snapped,
-    )
+    Placement {
+        rotation: rotation.rem_euclid(FULL_TURN),
+        ..start
+    }
 }
 
 /// The topmost visible clip at a place on the canvas.
@@ -606,8 +605,6 @@ struct StageDrag {
 pub struct StageState {
     drag: Option<StageDrag>,
     guides: Vec<Guide>,
-    /// A rotation that snapped to an eighth of a turn, to show as a number while it is held.
-    rotation_snapped: bool,
     /// Where the canvas was on screen in the last frame.
     pub frame: Option<Rect>,
     /// Where the rotate handle was in the last frame.
@@ -912,7 +909,6 @@ pub fn show(
     }
 
     state.guides.clear();
-    state.rotation_snapped = false;
     if let (Some(drag), Some(pointer)) = (state.drag, response.interact_pointer_pos())
         && let Some(clip) = view.clips.iter().find(|clip| clip.id == drag.clip)
     {
@@ -945,12 +941,7 @@ pub fn show(
                 state.guides = guides;
                 placement
             }
-            DragKind::Rotate => {
-                let (placement, snapped) =
-                    rotated(drag.start, clip.size, view.canvas, drag.from, at);
-                state.rotation_snapped = snapped;
-                placement
-            }
+            DragKind::Rotate => rotated(drag.start, clip.size, view.canvas, drag.from, at),
             DragKind::Crop(handle) => {
                 let full = Shown::of(
                     drag.start.uncropped(clip.size, view.canvas),
@@ -1077,7 +1068,7 @@ impl ControlSize {
     };
 }
 
-/// How wide the sound controls' popup is laid out, leaving room for labels and values.
+/// How wide the names before the sound controls' sliders are.
 const SOUND_LABEL_WIDTH: f32 = 58.0;
 const SPEED_MENU_WIDTH: f32 = 250.0;
 /// What is left of the right-hand panel inside its margins.
@@ -1087,12 +1078,7 @@ const SPEED_BOX_WIDTH: f32 = 44.0;
 const FADE_SLIDER_SECONDS: f64 = 2.0;
 
 fn sound_row_setup(ui: &mut egui::Ui, palette: &Palette, size: ControlSize) {
-    // The theme has no rail colour of its own that shows up on a raised surface.
-    let visuals = &mut ui.style_mut().visuals;
-    visuals.widgets.inactive.bg_fill = palette.border_strong;
-    visuals.widgets.hovered.bg_fill = palette.border_strong;
-    visuals.widgets.active.bg_fill = palette.border_strong;
-    visuals.selection.bg_fill = palette.accent;
+    style_slider(ui, palette);
     ui.spacing_mut().slider_width = size.slider;
 }
 
@@ -1648,11 +1634,7 @@ fn art_toolbar(
                         .on_hover_text(hint)
                 };
 
-            let shown = bar
-                .fill
-                .map_or(egui::Color32::TRANSPARENT, |[red, green, blue]| {
-                    egui::Color32::from_rgb(red, green, blue)
-                });
+            let shown = bar.fill.map_or(egui::Color32::TRANSPARENT, colour32);
             let swatch = ui
                 .put(
                     Rect::from_center_size(spot(0.0).center(), vec2(26.0, 26.0)),
@@ -1893,12 +1875,7 @@ fn arrange_controls(
                 .size(13.0)
                 .color(palette.text),
         );
-        // The theme has no rail colour of its own that shows up on a raised surface.
-        let visuals = &mut ui.style_mut().visuals;
-        visuals.widgets.inactive.bg_fill = palette.border_strong;
-        visuals.widgets.hovered.bg_fill = palette.border_strong;
-        visuals.widgets.active.bg_fill = palette.border_strong;
-        visuals.selection.bg_fill = palette.accent;
+        style_slider(ui, palette);
         ui.spacing_mut().slider_width = MORE_MENU_SLIDER_WIDTH;
         let percent = (share(placement.opacity) * 100.0).round() as u32;
         let mut opacity = f64::from(percent);
@@ -2516,11 +2493,9 @@ mod tests {
     #[test]
     fn dragging_around_a_clips_middle_turns_it_by_that_much() {
         // From straight below the middle round to straight left is a quarter turn clockwise.
-        let (placement, snapped) =
-            rotated(Placement::default(), CANVAS, CANVAS, (0.5, 0.9), (0.1, 0.5));
+        let placement = rotated(Placement::default(), CANVAS, CANVAS, (0.5, 0.9), (0.1, 0.5));
 
         assert_eq!(placement.rotation, 90_000);
-        assert!(snapped);
     }
 
     #[test]
@@ -2537,13 +2512,11 @@ mod tests {
             )
         };
 
-        let (close, snapped) = at_degrees(46.5);
+        let close = at_degrees(46.5);
         assert_eq!(close.rotation, 45_000);
-        assert!(snapped);
 
-        let (free, snapped) = at_degrees(60.0);
+        let free = at_degrees(60.0);
         assert!((free.rotation - 60_000).abs() < 100, "{free:?}");
-        assert!(!snapped);
     }
 
     #[test]
@@ -2554,7 +2527,7 @@ mod tests {
             ..Placement::default()
         };
 
-        let (turned, _) = rotated(start, CANVAS, CANVAS, (0.3, 0.9), (0.9, 0.5));
+        let turned = rotated(start, CANVAS, CANVAS, (0.3, 0.9), (0.9, 0.5));
 
         assert_eq!(turned.center_x, start.center_x);
         assert_eq!(turned.scale, start.scale);

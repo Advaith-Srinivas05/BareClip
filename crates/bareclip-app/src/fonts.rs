@@ -55,10 +55,7 @@ fn text_styles() -> BTreeMap<TextStyle, FontId> {
         (TextStyle::Small, regular(11.0)),
         (TextStyle::Body, regular(13.0)),
         (TextStyle::Button, regular(13.0)),
-        (
-            TextStyle::Heading,
-            FontId::new(20.0, FontFamily::Name(STRONG_FAMILY.into())),
-        ),
+        (TextStyle::Heading, strong(20.0)),
         (
             TextStyle::Monospace,
             FontId::new(13.0, FontFamily::Monospace),

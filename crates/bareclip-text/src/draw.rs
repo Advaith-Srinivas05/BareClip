@@ -11,7 +11,7 @@ use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping, Style, Weight,
 use crate::fonts::{Engine, engine, has_font};
 
 /// The largest picture a title draws, so that it always fits on the GPU.
-const LARGEST_SIDE: u32 = 4096;
+pub(crate) const LARGEST_SIDE: u32 = 4096;
 /// A picture can't show smaller than a twentieth of what fits the canvas, so a tiny title gets
 /// empty room around it rather than growing.
 const SMALLEST_SHARE_OF_CANVAS: u32 = 20;
@@ -41,7 +41,7 @@ const BAND_STEP: f32 = 0.05;
 const GLOW_BLUR: f32 = 0.09;
 /// The dark middle of letters that are drawn as outlines.
 const HOLLOW_MIDDLE: Colour = [18, 16, 26];
-const STARS: usize = 5;
+pub(crate) const STARS: usize = 5;
 const STAR_OFF: Colour = [96, 96, 96];
 /// How big quote marks are, compared with the words.
 const QUOTE_MARK_SIZE: f32 = 1.6;
@@ -503,10 +503,6 @@ impl Ink {
     }
 
     /// Paints only the words, with nothing a style adds around them.
-    pub(crate) fn paint_words_on(&self, paint: &mut Paint) {
-        self.paint_words(paint);
-    }
-
     fn paint_words(&self, paint: &mut Paint) {
         for y in 0..self.height {
             for x in 0..self.width {
@@ -717,7 +713,6 @@ fn arrange_on_canvas(
             layout
                 .boxes
                 .push((across(0.0, split, width, height - split), 0.0, background));
-            layout.fixed_boxes = 2;
             layout.first = (middle(first.width), split * 0.72 - first.height / 2.0);
             let place = (
                 middle(second_width),
@@ -939,19 +934,6 @@ fn arrange(
                 0.0,
                 0.0,
             ),
-            TitleShape::Disc => {
-                let across = first.width.max(first.height) + padding * 4.0;
-                let room = across * 0.12;
-                (
-                    across + room * 2.0,
-                    across + room * 2.0,
-                    0.0,
-                    (across + room * 2.0 - first.height) / 2.0 - padding,
-                    0.0,
-                    0.0,
-                    0.0,
-                )
-            }
             TitleShape::Band => (
                 widest.max(canvas.0 as f32 - padding * 2.0),
                 first.height,
@@ -1130,14 +1112,6 @@ fn arrange(
                 pixels * 0.03,
                 accent,
             ));
-        }
-        TitleShape::Disc => {
-            let side = width.min(height);
-            let ring = [accent[0] / 3 * 2, accent[1] / 3 * 2, accent[2] / 3 * 2];
-            boxes.push((across(0.0, 0.0, side, side), side / 2.0, ring));
-            let inner = side * 0.84;
-            let inset = (side - inner) / 2.0;
-            boxes.push((across(inset, inset, inner, inner), inner / 2.0, accent));
         }
         TitleShape::Band => {
             boxes.push((across(0.0, 0.0, width, height), 0.0, accent));
@@ -1405,7 +1379,7 @@ fn paint_title(
         for (words, place) in marks.iter().zip(places) {
             ink.words(engine, words, offset(place), title.accent, true);
         }
-        ink.paint_words_on(&mut paint);
+        ink.paint_words(&mut paint);
     }
     (paint.into_picture(), (width, height), logo_spot)
 }

@@ -1085,7 +1085,6 @@ fn recordings() -> [PathBuf; 2] {
         width: 320,
         height: 180,
         frame_rate: (10, 1),
-        bit_rate: 1_000_000,
         sound_tracks: vec![label("PC sound"), label("Microphone")],
         quality: Quality::default(),
         format: VideoFormat::H264,

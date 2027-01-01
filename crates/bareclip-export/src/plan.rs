@@ -26,10 +26,7 @@ fn rate_difference(first: &MediaInfo, other: &MediaInfo) -> Option<String> {
     if a <= 0.0 || b <= 0.0 || a.max(b) / a.min(b) <= SAME_RATE_RATIO {
         return None;
     }
-    let name = other.path.file_name().map_or_else(
-        || "A video".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
+    let name = other.file_name();
     Some(format!("{name} runs at {b:.0} fps instead of {a:.0} fps."))
 }
 
@@ -161,25 +158,11 @@ impl FullPlan {
 
         let sound_tracks = sound_labels(videos);
 
-        // Only for encoders with no quality setting: as much as the busiest video uses for
-        // each pixel, with a margin, at the finished size.
-        let pixels = f64::from(width) * f64::from(height);
-        let bit_rate = videos
-            .iter()
-            .map(|info| {
-                let seconds = info.duration.as_seconds().max(0.001);
-                let own_pixels = f64::from(info.video.width.max(1) * info.video.height.max(1));
-                info.size_bytes as f64 * 8.0 / seconds * pixels / own_pixels
-            })
-            .fold(2_000_000.0, f64::max)
-            * 1.5;
-
         Self {
             settings: VideoSettings {
                 width,
                 height,
                 frame_rate: frame_rate_for(&rates),
-                bit_rate: bit_rate as usize,
                 sound_tracks,
                 quality: Quality::default(),
                 format: VideoFormat::default(),
@@ -199,8 +182,6 @@ impl FullPlan {
     /// The same plan with the export window's choice of quality and frame rate.
     pub fn with_choices(mut self, quality: Quality, rate: ExportRate) -> Self {
         self.settings.quality = quality;
-        self.settings.bit_rate =
-            (self.settings.bit_rate as f64 * quality.share_of_bit_rate()) as usize;
         if let ExportRate::Fps(fps) = rate {
             self.settings.frame_rate = (fps as i32, 1);
         }
@@ -354,10 +335,7 @@ pub fn size_problem(canvas: (u32, u32), video: &MediaInfo) -> Option<String> {
     if final_size(&[size]) == Some(canvas) {
         return None;
     }
-    let name = video.path.file_name().map_or_else(
-        || "A video".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
+    let name = video.file_name();
     Some(format!(
         "{name} is {} x {} and the project is {} x {}, so it is fitted to the project.",
         size.0, size.1, canvas.0, canvas.1
@@ -486,7 +464,6 @@ mod tests {
 
     fn audio(codec: &str, title: Option<&str>) -> AudioInfo {
         AudioInfo {
-            stream_index: 1,
             codec: codec.to_owned(),
             channels: 2,
             sample_rate: 48000,
@@ -502,7 +479,6 @@ mod tests {
             size_bytes: 1_000_000,
             duration: Ticks::from_seconds(10.0),
             video: VideoInfo {
-                stream_index: 0,
                 codec: "h264".to_owned(),
                 width,
                 height,

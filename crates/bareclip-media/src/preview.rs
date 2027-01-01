@@ -18,7 +18,7 @@ use ffmpeg_next::{
 
 use crate::{
     error::MediaError,
-    full::{coefficients_of, is_full_range, matrix_of},
+    full::{SOUND_CHANNELS, coefficients_of, is_full_range, matrix_of, packed_rows},
     probe::{discard_other_streams, to_time_base},
     turn::Orientation,
 };
@@ -77,9 +77,6 @@ pub fn fit_preview_size(width: u32, height: u32, max_width: u32, max_height: u32
     )
 }
 
-/// Sound always comes out as interleaved stereo.
-pub(crate) const PREVIEW_CHANNELS: usize = 2;
-
 /// A picture's stored values, tightly packed, for drawing with others on the GPU.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewPlanes {
@@ -122,7 +119,7 @@ impl PreviewFrame {
 #[derive(Debug)]
 pub enum DecodeStep {
     Frame(PreviewFrame),
-    Skipped { pts: i64 },
+    Skipped,
     End,
 }
 
@@ -201,7 +198,7 @@ impl VideoPreview {
             if self.decoder.receive_frame(&mut decoded).is_ok() {
                 let pts = decoded.timestamp().unwrap_or_default();
                 if show_from.is_some_and(|from| pts < from) {
-                    return Ok(DecodeStep::Skipped { pts });
+                    return Ok(DecodeStep::Skipped);
                 }
                 return Ok(DecodeStep::Frame(self.convert(&decoded, pts)?));
             }
@@ -276,23 +273,15 @@ impl VideoPreview {
             scaler.run(decoded, &mut converted)?;
         }
 
-        let packed = |plane: usize, width: usize, height: usize| {
-            let stride = converted.stride(plane);
-            let data = converted.data(plane);
-            let mut values = Vec::with_capacity(width * height);
-            for row in 0..height {
-                values.extend_from_slice(&data[stride * row..stride * row + width]);
-            }
-            values
-        };
         let (width, height) = (out_width as usize, out_height as usize);
         let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
         // The small picture is turned rather than the decoded one, which costs far less.
-        let upright = |values: Vec<u8>, size: (usize, usize)| {
+        let upright = |plane: usize, size: (usize, usize)| {
+            let values = packed_rows(&converted, plane, size.0, size.1);
             if self.orientation.is_upright() {
                 values
             } else {
-                self.orientation.turn_samples(&values, size, size.0, 1)
+                self.orientation.turn_samples::<1>(&values, size, size.0)
             }
         };
         let (shown_width, shown_height) = self.output_size;
@@ -303,15 +292,9 @@ impl VideoPreview {
             height: shown_height,
             rgba: Vec::new(),
             planes: Some(PreviewPlanes {
-                y: upright(packed(0, width, height), (width, height)),
-                u: upright(
-                    packed(1, chroma_width, chroma_height),
-                    (chroma_width, chroma_height),
-                ),
-                v: upright(
-                    packed(2, chroma_width, chroma_height),
-                    (chroma_width, chroma_height),
-                ),
+                y: upright(0, (width, height)),
+                u: upright(1, (chroma_width, chroma_height)),
+                v: upright(2, (chroma_width, chroma_height)),
                 color: ColorFormat { matrix, full_range },
             }),
         })
@@ -349,13 +332,7 @@ impl VideoPreview {
             scaler.run(decoded, &mut converted)?;
         }
 
-        let row_bytes = out_width as usize * 4;
-        let stride = converted.stride(0);
-        let data = converted.data(0);
-        let mut rgba = Vec::with_capacity(row_bytes * out_height as usize);
-        for row in 0..out_height as usize {
-            rgba.extend_from_slice(&data[stride * row..stride * row + row_bytes]);
-        }
+        let rgba = packed_rows(&converted, 0, out_width as usize * 4, out_height as usize);
         let (shown_width, shown_height) = self.output_size;
 
         Ok(PreviewFrame {
@@ -437,7 +414,6 @@ pub struct AudioPreview {
     tracks: Vec<(usize, AudioTrackDecoder)>,
     sample_rate: u32,
     sent_eof: bool,
-    next_to_drain: usize,
 }
 
 impl AudioPreview {
@@ -473,7 +449,6 @@ impl AudioPreview {
             tracks,
             sample_rate,
             sent_eof: false,
-            next_to_drain: 0,
         })
     }
 
@@ -541,10 +516,8 @@ impl AudioPreview {
         }
 
         // Anything already decoded comes first.
-        for offset in 0..self.tracks.len() {
-            let position = (self.next_to_drain + offset) % self.tracks.len();
+        for position in 0..self.tracks.len() {
             if let Some(chunk) = self.drain_track(position)? {
-                self.next_to_drain = position;
                 return Ok(AudioStep::Chunk(chunk));
             }
         }
@@ -647,7 +620,7 @@ impl AudioPreview {
             );
             resampler.run(&decoded, &mut converted)?;
         }
-        start_frame -= (held_back.len() / 2) as i64;
+        start_frame -= (held_back.len() / SOUND_CHANNELS) as i64;
         let mut samples = held_back;
         samples.extend(stereo_samples(&converted));
 
@@ -660,7 +633,7 @@ impl AudioPreview {
 }
 
 fn stereo_samples(sound: &frame::Audio) -> impl Iterator<Item = f32> {
-    sound.data(0)[..sound.samples() * 2 * size_of::<f32>()]
+    sound.data(0)[..sound.samples() * SOUND_CHANNELS * size_of::<f32>()]
         .as_chunks::<{ size_of::<f32>() }>()
         .0
         .iter()

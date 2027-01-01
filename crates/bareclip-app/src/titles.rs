@@ -16,8 +16,8 @@ use bareclip_media::VideoInfo;
 use bareclip_text::{MovingTitle, draw_font_name, draw_title, draw_title_with_logo, font_list};
 
 use super::*;
+use crate::components::{colour32, style_slider};
 
-/// As wide as the media panel.
 /// The canvas the Text panel's cards draw their styles for. Only the shape matters, and these are
 /// shown smaller than they are drawn so they stay sharp on any display.
 const CARD_CANVAS: (u32, u32) = (640, 360);
@@ -177,15 +177,21 @@ pub(super) fn texture_of(
     ctx.load_texture(name, image, TextureOptions::LINEAR)
 }
 
-/// The squares that mean "see-through" behind a style, so that a black outline or box shows up.
-fn paint_checks(painter: &egui::Painter, palette: &Palette, rect: egui::Rect) {
+/// The squares that mean "see-through" behind a style or a library item, each `size` across, so
+/// that a black outline or box shows up.
+pub(super) fn paint_checks(
+    painter: &egui::Painter,
+    palette: &Palette,
+    rect: egui::Rect,
+    size: f32,
+) {
     painter.rect_filled(rect, CARD_RADIUS, palette.raised);
-    let columns = (rect.width() / CARD_CHECK).ceil() as usize;
-    let rows = (rect.height() / CARD_CHECK).ceil() as usize;
+    let columns = (rect.width() / size).ceil() as usize;
+    let rows = (rect.height() / size).ceil() as usize;
     for row in 0..rows {
         for column in (row % 2..columns).step_by(2) {
-            let corner = rect.left_top() + vec2(column as f32, row as f32) * CARD_CHECK;
-            let check = egui::Rect::from_min_size(corner, vec2(CARD_CHECK, CARD_CHECK));
+            let corner = rect.left_top() + vec2(column as f32, row as f32) * size;
+            let check = egui::Rect::from_min_size(corner, vec2(size, size));
             painter.rect_filled(check.intersect(rect), 0.0, palette.surface);
         }
     }
@@ -256,14 +262,23 @@ fn round_off_corners(painter: &egui::Painter, rect: egui::Rect, radius: f32, col
     painter.add(mesh);
 }
 
-/// Gets a slider ready to fill the panel, in BareClip's colours.
-pub(super) fn style_slider(ui: &mut egui::Ui, palette: &Palette) {
-    let visuals = &mut ui.style_mut().visuals;
-    visuals.widgets.inactive.bg_fill = palette.border_strong;
-    visuals.widgets.hovered.bg_fill = palette.border_strong;
-    visuals.widgets.active.bg_fill = palette.border_strong;
-    visuals.selection.bg_fill = palette.accent;
-    ui.spacing_mut().slider_width = ui.available_width();
+/// The slider for the size of a title or its logo. It gives the new size when moved.
+fn size_slider(ui: &mut egui::Ui, palette: &Palette, name: &str, size: i32) -> Option<i32> {
+    style_slider(ui, palette);
+    let whole = f64::from(WHOLE);
+    let mut shown = f64::from(size) / whole;
+    let range = f64::from(SMALLEST_SIZE) / whole..=f64::from(LARGEST_SIZE) / whole;
+    let slider = ui.add(
+        egui::Slider::new(&mut shown, range)
+            .show_value(false)
+            .trailing_fill(true),
+    );
+    slider.widget_info(|| egui::WidgetInfo::slider(slider.enabled(), shown * 100.0, name));
+    // Holding on to the keyboard would stop the arrow keys moving the playhead.
+    if slider.drag_stopped() || slider.clicked() {
+        slider.surrender_focus();
+    }
+    slider.changed().then(|| (shown * whole).round() as i32)
 }
 
 /// How much of a row the number beside a slider takes.
@@ -303,10 +318,6 @@ fn paint_turned(
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     painter.add(egui::Shape::mesh(mesh));
-}
-
-fn colour32(colour: Colour) -> Color32 {
-    Color32::from_rgb(colour[0], colour[1], colour[2])
 }
 
 impl Editor {
@@ -473,7 +484,6 @@ impl Editor {
                 size_bytes: 0,
                 duration: STILL_LENGTH,
                 video: VideoInfo {
-                    stream_index: 0,
                     codec: "title".to_owned(),
                     width: 1,
                     height: 1,
@@ -1040,9 +1050,7 @@ impl Editor {
                     ui.add_space(6.0);
                 }
             });
-        if self.card_hover.as_ref().is_some_and(|hover| !hover.seen) {
-            self.card_hover = None;
-        }
+        self.card_hover.take_if(|hover| !hover.seen);
         if let Some(style) = add {
             let time = self.position();
             self.add_title(style, time, None);
@@ -1084,7 +1092,7 @@ impl Editor {
         let (rest_texture, rest_scale, logo_spot) =
             (card.texture.clone(), card.scale, card.logo_spot);
         let painter = ui.painter_at(rect);
-        paint_checks(&painter, palette, rect);
+        paint_checks(&painter, palette, rect, CARD_CHECK);
         let picture = rest_texture.size_vec2();
         let fills = style.fills_its_card();
         let (room, fit) = card_view(style, rect, picture);
@@ -1193,7 +1201,7 @@ impl Editor {
         // The pause at the end of a loop leaves the card empty for a moment, like a clip ending.
         let pose = motion.pose(stage);
         let rest_size = (picture.x as u32, picture.y as u32);
-        let frame_size = if motion.draws_frames() && motion.draws_frame_at(stage) {
+        let frame_size = if motion.draws_frame_at(stage) {
             let moving = hover
                 .moving
                 .get_or_insert_with(|| MovingTitle::prepare(&title, canvas, None));
@@ -1345,7 +1353,9 @@ impl Editor {
         self.font_picker(ui, palette, id, title, width);
 
         heading(ui, "Size");
-        self.size_slider(ui, palette, id, title);
+        if let Some(size) = size_slider(ui, palette, "Title size", title.size) {
+            self.change_title_look(id, |title| title.size = size);
+        }
 
         ui.add_space(6.0);
         if let Some(colour) = self.colour_row(ui, palette, "Text colour", Some(title.colour), false)
@@ -1408,22 +1418,8 @@ impl Editor {
         ui.add_space(6.0);
         ui.label(RichText::new("Logo size").font(fonts::strong(13.0)));
         ui.add_space(4.0);
-        style_slider(ui, palette);
-        let whole = f64::from(WHOLE);
-        let mut size = f64::from(title.logo_size) / whole;
-        let range = f64::from(SMALLEST_SIZE) / whole..=f64::from(LARGEST_SIZE) / whole;
-        let slider = ui.add(
-            egui::Slider::new(&mut size, range)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        slider
-            .widget_info(|| egui::WidgetInfo::slider(slider.enabled(), size * 100.0, "Logo size"));
-        if slider.changed() {
-            self.change_title_look(id, |title| title.logo_size = (size * whole).round() as i32);
-        }
-        if slider.drag_stopped() || slider.clicked() {
-            slider.surrender_focus();
+        if let Some(size) = size_slider(ui, palette, "Logo size", title.logo_size) {
+            self.change_title_look(id, |title| title.logo_size = size);
         }
         ui.add_space(6.0);
         let import = ActionButton::new(palette, Kind::Secondary, "Import logo")
@@ -1468,27 +1464,6 @@ impl Editor {
             return;
         }
         self.change_title_look(id, |title| title.logo = Some(path.clone()));
-    }
-
-    fn size_slider(&mut self, ui: &mut egui::Ui, palette: &Palette, id: MediaId, title: &Title) {
-        style_slider(ui, palette);
-        let whole = f64::from(WHOLE);
-        let mut size = f64::from(title.size) / whole;
-        let range = f64::from(SMALLEST_SIZE) / whole..=f64::from(LARGEST_SIZE) / whole;
-        let slider = ui.add(
-            egui::Slider::new(&mut size, range)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        slider
-            .widget_info(|| egui::WidgetInfo::slider(slider.enabled(), size * 100.0, "Title size"));
-        if slider.changed() {
-            self.change_title_look(id, |title| title.size = (size * whole).round() as i32);
-        }
-        // Holding on to the keyboard would stop the arrow keys moving the playhead.
-        if slider.drag_stopped() || slider.clicked() {
-            slider.surrender_focus();
-        }
     }
 
     /// A named colour with a swatch that opens the choices. The outer `Option` says whether a

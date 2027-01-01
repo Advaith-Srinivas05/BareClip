@@ -171,7 +171,7 @@ impl ShownTitle {
         }
         let stage = self.motion.stage(seconds, length);
         let pose = self.motion.pose(stage);
-        let draws = self.motion.draws_frames() && self.motion.draws_frame_at(stage);
+        let draws = self.motion.draws_frame_at(stage);
         if draws {
             let key = self.motion.frame_key(stage);
             let moving = self.moving.get_or_insert_with(|| {
@@ -413,35 +413,21 @@ pub fn export_layered_as(
                         .iter()
                         .enumerate()
                         .filter_map(|(index, clip)| {
-                            if let Some(shown) = titles.get(&clip.key) {
-                                in_stack.push(index);
-                                let picture = shown.picture();
-                                let placement = shown.place;
-                                let size = (picture.width, picture.height);
-                                // Its colours, effects and fades, the same as the preview's.
-                                let mut look = placement.look();
-                                look.grade = clip.look.grade();
-                                look.effects = clip.look.effects.at(
-                                    Ticks(time.0 - clip.start.0),
-                                    Ticks(clip.end().0 - clip.start.0),
-                                    clip.source.start.0,
-                                );
-                                let opacity = placement.opacity as f32 / WHOLE as f32;
-                                return Some(Layer {
-                                    picture: picture.into(),
-                                    rect: placement.rect(size, canvas),
-                                    opacity: opacity * clip.fade_at(time),
-                                    look,
-                                });
-                            }
-                            let picture: LayerPicture = if clip.source.is_still() {
-                                stills.get(&clip.input)?.into()
-                            } else {
-                                feeds.get(&clip.key)?.shown.as_ref()?.view().into()
-                            };
-                            let placement = clip.placement.at(Ticks(time.0 - clip.start.0));
-                            let size = sizes.get(&clip.input).copied()?;
+                            let (picture, placement, size) =
+                                if let Some(shown) = titles.get(&clip.key) {
+                                    let picture = shown.picture();
+                                    (picture.into(), shown.place, (picture.width, picture.height))
+                                } else {
+                                    let picture: LayerPicture = if clip.source.is_still() {
+                                        stills.get(&clip.input)?.into()
+                                    } else {
+                                        feeds.get(&clip.key)?.shown.as_ref()?.view().into()
+                                    };
+                                    let placement = clip.placement.at(Ticks(time.0 - clip.start.0));
+                                    (picture, placement, sizes.get(&clip.input).copied()?)
+                                };
                             in_stack.push(index);
+                            // Its colours, effects and fades, the same as the preview's.
                             let mut look = placement.look();
                             look.grade = clip.look.grade();
                             look.effects = clip.look.effects.at(

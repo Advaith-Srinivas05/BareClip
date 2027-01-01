@@ -8,7 +8,7 @@ use eframe::egui::{Pos2, Rect, Vec2, pos2};
 
 /// The closest the player zooms, in real pixels on screen per pixel of video.
 pub const MOST_ZOOM: f32 = 8.0;
-/// How much one notch of the wheel or a press of Ctrl+= zooms.
+/// How much one notch of the wheel zooms.
 pub const STEP: f32 = 1.25;
 /// The furthest out the player zooms, as a share of fit, leaving the picture a quarter of the
 /// size that fits.

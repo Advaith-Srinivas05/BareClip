@@ -14,7 +14,9 @@ use eframe::egui::{
     UiBuilder, emath::TSTransform, pos2, vec2,
 };
 
-use super::{NORMAL_SPEED, SPEEDS, VOLUME_STEP, Viewer, file_details, wheel_notches, zoom};
+use super::{
+    NORMAL_SPEED, SPEEDS, VOLUME_STEP, Viewer, file_details, pill::raised_card, wheel_notches, zoom,
+};
 use crate::{
     components::{self, IconButton, Kind, MenuItem},
     fonts, icons, text,
@@ -48,7 +50,7 @@ const SKIP_ARROW_SIZE: f32 = 20.0;
 const SKIP_ARROW_RAISE: f32 = 4.0;
 const SKIP_NUMBER_SIZE: f32 = 10.5;
 const SKIP_NUMBER_DROP: f32 = 8.0;
-/// The room between a flyout and its button, and how far it rises into place as it opens.
+/// The room between a flyout and its button.
 const FLYOUT_GAP: f32 = 6.0;
 /// How small a flyout starts as it grows out of its button.
 const FLYOUT_START_SCALE: f32 = 0.4;
@@ -76,17 +78,15 @@ fn bar_fill(palette: &Palette, floating: bool) -> Color32 {
     }
 }
 
-/// Under a bar: its fill, a line along its edge with the picture while it doesn't float, and
-/// something that keeps clicks, drags and the wheel off the picture under it. It has to sense
+/// Under the bottom bar: its fill, a line along its edge with the picture while it doesn't float,
+/// and something that keeps clicks, drags and the wheel off the picture under it. It has to sense
 /// drags too, or the picture, which does, still counts as under the mouse.
-pub(super) fn bar_backdrop(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    rect: Rect,
-    floating: bool,
-    name: &str,
-) {
-    let _ = ui.interact(rect, egui::Id::unique(name), Sense::click_and_drag());
+pub(super) fn bar_backdrop(ui: &mut egui::Ui, palette: &Palette, rect: Rect, floating: bool) {
+    let _ = ui.interact(
+        rect,
+        egui::Id::unique("viewer_bottom_bar"),
+        Sense::click_and_drag(),
+    );
     ui.painter()
         .rect_filled(rect, 0.0, bar_fill(palette, floating));
     if !floating {
@@ -118,33 +118,10 @@ impl Viewer {
 
     /// Close, maximise or restore, and minimise, laid out from the right.
     pub(super) fn window_buttons(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        let ctx = ui.ctx().clone();
-        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
         ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
-        let button = |icon, name| {
-            IconButton::new(palette, Kind::Ghost, icon, name).size(WINDOW_BUTTON_SIZE, 16.0)
-        };
-        if ui
-            .add(button(icons::X, "Close window"))
-            .on_hover_text("Close")
-            .clicked()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        let (icon, name, hint) = if maximized {
-            (icons::COPY, "Restore window", "Restore")
-        } else {
-            (icons::SQUARE, "Maximise window", "Maximise")
-        };
-        if ui.add(button(icon, name)).on_hover_text(hint).clicked() {
-            self.toggle_maximized(&ctx, maximized);
-        }
-        if ui
-            .add(button(icons::MINUS, "Minimise window"))
-            .on_hover_text("Minimise")
-            .clicked()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        if components::window_buttons(ui, palette, WINDOW_BUTTON_SIZE, maximized) {
+            self.toggle_maximized(ui.ctx(), maximized);
         }
     }
 
@@ -198,22 +175,15 @@ impl Viewer {
                     {
                         self.toggle_info();
                     }
-                    let trimming = self.trim.is_some();
-                    let kind = if trimming { Kind::Chosen } else { Kind::Ghost };
                     if ui
                         .add_enabled(
                             has_file,
-                            IconButton::new(palette, kind, icons::SCISSORS, "Trim"),
+                            IconButton::new(palette, Kind::Ghost, icons::SCISSORS, "Trim"),
                         )
                         .on_hover_text("Trim")
                         .clicked()
                     {
-                        if trimming {
-                            self.close_trimmer();
-                        } else {
-                            let ctx = ui.ctx().clone();
-                            self.open_trimmer(&ctx);
-                        }
+                        self.open_trimmer();
                     }
                     if ui
                         .add_enabled(
@@ -292,7 +262,7 @@ impl Viewer {
         rect: Rect,
         floating: bool,
     ) {
-        bar_backdrop(ui, palette, rect, floating, "viewer_bottom_bar");
+        bar_backdrop(ui, palette, rect, floating);
         let has_file = self.file.is_some();
         let picture = self.video_size().is_some();
 
@@ -477,7 +447,7 @@ impl Viewer {
             for (index, choice) in SPEEDS.iter().enumerate().rev() {
                 let name = text::speed_name(*choice);
                 if ui
-                    .add(MenuItem::choice(palette, &name, index == speed).short(SPEED_MENU_WIDTH))
+                    .add(MenuItem::choice(palette, &name, index == speed).width(SPEED_MENU_WIDTH))
                     .clicked()
                 {
                     chosen = Some(index);
@@ -899,15 +869,7 @@ fn time_bubble(ctx: &egui::Context, palette: &Palette, anchor: egui::Pos2, time:
         screen.right() - size.x / 2.0 - 4.0,
     );
     let rect = Rect::from_min_size(pos2(x - size.x / 2.0, anchor.y - size.y), size);
-    let shadow = ctx.global_style().visuals.popup_shadow;
-    painter.add(shadow.as_shape(rect, 6.0));
-    painter.rect_filled(rect, 6.0, palette.raised);
-    painter.rect_stroke(
-        rect,
-        6.0,
-        Stroke::new(1.0, palette.border),
-        egui::StrokeKind::Inside,
-    );
+    raised_card(&painter, palette, rect, 6.0);
     painter.galley(rect.center() - galley.size() / 2.0, galley, palette.text);
 }
 

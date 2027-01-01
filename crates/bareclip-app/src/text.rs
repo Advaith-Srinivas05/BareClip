@@ -16,17 +16,13 @@ use bareclip_media::{AudioInfo, ExportReport, MediaInfo, Quality, VideoFormat};
 pub const VIDEO_EXTENSIONS: [&str; 12] = [
     "mp4", "mkv", "mov", "webm", "avi", "ts", "m4v", "wmv", "flv", "3gp", "mts", "m2ts",
 ];
-/// Sound with no picture.
+/// Sound with no picture. The player opens all of it on a double-click.
 pub const AUDIO_EXTENSIONS: [&str; 10] = [
     "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma", "aiff", "mka",
 ];
 /// Videos the player opens on a double-click. Not `ts`, which TypeScript uses too.
 pub const PLAYER_VIDEO_EXTENSIONS: [&str; 11] = [
     "mp4", "mkv", "mov", "webm", "avi", "m4v", "wmv", "flv", "3gp", "mts", "m2ts",
-];
-/// Sound the player opens on a double-click.
-pub const PLAYER_AUDIO_EXTENSIONS: [&str; 10] = [
-    "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma", "aiff", "mka",
 ];
 
 /// Whether the player opens this kind of file, going by its extension in any case.
@@ -37,7 +33,7 @@ pub fn is_playable(path: &Path) -> bool {
             let extension = extension.to_ascii_lowercase();
             PLAYER_VIDEO_EXTENSIONS
                 .iter()
-                .chain(&PLAYER_AUDIO_EXTENSIONS)
+                .chain(&AUDIO_EXTENSIONS)
                 .any(|known| *known == extension)
         })
 }
@@ -193,11 +189,7 @@ pub fn elapsed(seconds: f64) -> String {
 pub fn codec_name(codec: &str) -> String {
     match codec {
         "h264" => "H.264".to_owned(),
-        "hevc" => "HEVC".to_owned(),
-        "av1" => "AV1".to_owned(),
-        "aac" => "AAC".to_owned(),
         "opus" => "Opus".to_owned(),
-        "mp3" => "MP3".to_owned(),
         other => other.to_uppercase(),
     }
 }
@@ -834,7 +826,7 @@ mod tests {
     fn the_player_opens_21_kinds_of_file_and_never_ts_or_images() {
         let all: Vec<&str> = PLAYER_VIDEO_EXTENSIONS
             .iter()
-            .chain(&PLAYER_AUDIO_EXTENSIONS)
+            .chain(&AUDIO_EXTENSIONS)
             .copied()
             .collect();
         assert_eq!(all.len(), 21);
@@ -904,7 +896,7 @@ mod tests {
         );
         for (kinds, type_name) in [
             (&PLAYER_VIDEO_EXTENSIONS[..], "BareClip.Video"),
-            (&PLAYER_AUDIO_EXTENSIONS[..], "BareClip.Audio"),
+            (&AUDIO_EXTENSIONS[..], "BareClip.Audio"),
         ] {
             for extension in kinds {
                 assert!(
@@ -1276,7 +1268,6 @@ mod tests {
     #[test]
     fn audio_tracks_use_their_title_or_position() {
         let mut track = AudioInfo {
-            stream_index: 1,
             codec: "aac".to_owned(),
             channels: 2,
             sample_rate: 48_000,

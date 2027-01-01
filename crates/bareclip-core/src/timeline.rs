@@ -246,21 +246,20 @@ impl Timeline {
 
     /// Puts saved clips back, each with a new id. Going through the usual rules means a
     /// file edited by hand can't produce an arrangement the editor couldn't.
-    pub(crate) fn restore(saved: impl IntoIterator<Item = (MediaId, Clip)>) -> Self {
-        let mut clips: Vec<(MediaId, Clip)> = saved
+    pub(crate) fn restore(saved: impl IntoIterator<Item = Clip>) -> Self {
+        let mut clips: Vec<Clip> = saved
             .into_iter()
-            .filter(|(_, clip)| clip.source.start < clip.source.end)
+            .filter(|clip| clip.source.start < clip.source.end)
             .collect();
-        clips.sort_by_key(|(_, clip)| clip.start);
+        clips.sort_by_key(|clip| clip.start);
         let mut timeline = Self::default();
-        for (media, clip) in clips {
+        for clip in clips {
             let id = next_clip_id();
             let wanted = clip.start.max(Ticks(0));
             // Past whatever is already there, since these arrive in order.
             let start = wanted.max(timeline.duration());
             timeline.clips.push(Clip {
                 id,
-                media,
                 start,
                 placement: clip.placement.clamped(),
                 sound: clip.sound.clamped(),
@@ -318,33 +317,6 @@ impl Timeline {
         self.settle(clip);
     }
 
-    /// Closes the dead space around a moment by moving every later clip back.
-    pub fn remove_gap(&mut self, time: Ticks) -> bool {
-        let Some(gap) = self.gap_at(time) else {
-            return false;
-        };
-        for clip in &mut self.clips {
-            if clip.start >= gap.end {
-                clip.start = Ticks(clip.start.0 - gap.duration().0);
-            }
-        }
-        true
-    }
-
-    /// Closes all the dead space, so the clips play straight after one another.
-    pub fn remove_all_gaps(&mut self) -> bool {
-        let mut free = Ticks(0);
-        let mut changed = false;
-        for clip in &mut self.clips {
-            if clip.start != free {
-                clip.start = free;
-                changed = true;
-            }
-            free = clip.end();
-        }
-        changed
-    }
-
     /// Where something of a given length ends up if dropped at a moment. If its front
     /// lands on a clip it goes to whichever side of that clip it mostly covers.
     /// Otherwise it stays where it was dropped, and later clips make room.
@@ -390,19 +362,7 @@ impl Timeline {
 
     /// Adds a clip to the end of the timeline.
     pub fn push(&mut self, media: MediaId, source: TimeRange) -> ClipId {
-        let id = next_clip_id();
-        self.clips.push(Clip {
-            id,
-            media,
-            start: self.duration(),
-            source,
-            placement: Placement::default(),
-            sound: ClipSound::default(),
-            speed: Speed::default(),
-            look: ClipLook::default(),
-            transition: None,
-        });
-        id
+        self.place(media, source, self.duration())
     }
 
     /// Adds a clip as close as it can get to a moment.
@@ -520,23 +480,20 @@ impl Timeline {
             index + 1,
             Clip {
                 id: second,
-                media: clip.media,
                 start,
                 source: TimeRange {
                     start: source_time,
                     end: clip.source.end,
                 },
-                placement: clip.placement,
                 sound: ClipSound {
                     fade_in: 0,
                     ..clip.sound
                 },
-                speed: clip.speed,
                 look: ClipLook {
                     fade_in: 0,
                     ..clip.look
                 },
-                transition: clip.transition,
+                ..clip
             },
         );
         Some(second)
@@ -556,21 +513,13 @@ impl Timeline {
     /// Changes how fast a clip plays. It keeps its start, so playing faster leaves dead space
     /// after it, and playing slower moves later clips along only as far as they must.
     pub(crate) fn set_speed(&mut self, id: ClipId, speed: Speed) -> bool {
-        let Some(index) = self.index_of(id) else {
+        let Some(clip) = self.clip(id) else {
             return false;
         };
         let speed = speed.clamped();
-        let changed = self.clips[index].speed != speed;
-        self.clips[index].speed = speed;
-        let mut free = self.clips[index].end();
-        for later in &mut self.clips[index + 1..] {
-            if later.start >= free {
-                break;
-            }
-            later.start = free;
-            free = later.end();
-        }
-        changed
+        self.remove(id);
+        self.settle(Clip { speed, ..clip });
+        clip.speed != speed
     }
 
     /// Changes how a clip sounds. Returns whether that changed anything.
@@ -890,29 +839,6 @@ mod tests {
     }
 
     #[test]
-    fn removing_all_gaps_closes_every_one_and_keeps_the_order() {
-        let (mut timeline, ids) = three_clips();
-        timeline.move_clip(ids[2], Ticks(100));
-        timeline.move_clip(ids[1], Ticks(50));
-        timeline.move_clip(ids[0], Ticks(5));
-        assert_eq!(timeline.gaps().len(), 3);
-
-        assert!(timeline.remove_all_gaps());
-
-        assert!(timeline.gaps().is_empty());
-        assert_eq!(order(&timeline), ids);
-        assert_eq!(starts(&timeline), [0, 10, 30]);
-    }
-
-    #[test]
-    fn removing_all_gaps_with_none_changes_nothing() {
-        let (mut timeline, _) = three_clips();
-
-        assert!(!timeline.remove_all_gaps());
-        assert_eq!(starts(&timeline), [0, 10, 30]);
-    }
-
-    #[test]
     fn a_duplicate_lands_straight_after_its_clip_with_the_same_footage() {
         let (mut timeline, ids) = three_clips();
 
@@ -1084,42 +1010,6 @@ mod tests {
         assert_eq!(timeline.remove_media(VIDEO), 2);
 
         assert_eq!(order(&timeline), [ids[1]]);
-    }
-
-    #[test]
-    fn dead_space_can_be_removed_by_hand() {
-        let (mut timeline, ids) = three_clips();
-        timeline.remove(ids[1]);
-
-        assert!(timeline.remove_gap(Ticks(20)));
-
-        assert_eq!(starts(&timeline), [0, 10]);
-        assert!(timeline.gaps().is_empty());
-        assert_eq!(timeline.duration(), Ticks(40));
-    }
-
-    #[test]
-    fn removing_one_gap_leaves_the_others() {
-        let (mut timeline, ids) = three_clips();
-        timeline.trim(ids[0], ClipEdge::Start, Ticks(4), Ticks(100), Ticks(1));
-        timeline.remove(ids[1]);
-
-        assert_eq!(timeline.gaps(), [range(0, 4), range(10, 30)]);
-        timeline.remove_gap(Ticks(2));
-
-        assert_eq!(starts(&timeline), [0, 26]);
-        assert_eq!(timeline.gaps(), [range(6, 26)]);
-    }
-
-    #[test]
-    fn removing_a_gap_where_there_is_none_changes_nothing() {
-        let (mut timeline, _) = three_clips();
-        let before = timeline.clone();
-
-        assert!(!timeline.remove_gap(Ticks(15)));
-        assert!(!timeline.remove_gap(Ticks(500)));
-
-        assert_eq!(timeline, before);
     }
 
     #[test]

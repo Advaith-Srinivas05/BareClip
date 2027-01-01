@@ -112,7 +112,7 @@ fn ease(t: f32) -> f32 {
 }
 
 fn black(colour: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(colour.rgb + vec3<f32>(0.0) * (1.0 - colour.a), 1.0);
+    return vec4<f32>(colour.rgb, 1.0);
 }
 
 // A heart, with values below 0 inside it.
@@ -356,9 +356,8 @@ fn fragment_main(corner: Corner) -> @location(0) vec4<f32> {
             let fold = 1.3 - ease(p) * 1.7 + (uv.y - 0.5) * 0.25;
             let past = uv.x - fold;
             if past < 0.0 {
-                let at = uv;
                 let shade = 1.0 - smoothstep(-0.12, 0.0, past) * 0.25;
-                return vec4<f32>(a(at).rgb * shade, a(at).a);
+                return vec4<f32>(a(uv).rgb * shade, a(uv).a);
             }
             let flap = 0.2;
             if past < flap {

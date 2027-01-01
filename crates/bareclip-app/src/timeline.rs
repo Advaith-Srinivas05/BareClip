@@ -828,8 +828,6 @@ pub struct TimelineState {
     pub scale: TimeScale,
     pub scrollbar: Rect,
     pub zoom_buttons: [Rect; 3],
-    /// The moment under the pointer, if it is over the timeline.
-    pub hover_time: Option<Ticks>,
     /// The time shown under the pointer, which is only over empty parts of the timeline.
     pub hover_readout: Option<Ticks>,
     /// Where the clip being trimmed starts and ends, and which end has hold of the pointer.
@@ -880,7 +878,6 @@ impl Default for TimelineState {
             },
             scrollbar: Rect::NOTHING,
             zoom_buttons: [Rect::NOTHING; 3],
-            hover_time: None,
             hover_readout: None,
             trim_readout: None,
             scrubbed_to: None,
@@ -1116,11 +1113,11 @@ fn draw_ruler(painter: &egui::Painter, palette: &Palette, scale: &TimeScale, rec
                 Stroke::new(1.0, palette.border),
             );
             if x + RULER_LABEL_WIDTH <= rect.right() {
-                let label = format_timecode(Ticks::from_seconds(seconds));
+                let time = Ticks::from_seconds(seconds);
                 let text = if step >= 1.0 {
-                    label.split('.').next().unwrap_or(&label).to_owned()
+                    text::whole_time(time)
                 } else {
-                    label
+                    format_timecode(time)
                 };
                 painter.text(
                     pos2(x + 6.0, rect.top() + 6.0),
@@ -1154,26 +1151,16 @@ fn draw_hatch(painter: &egui::Painter, rect: Rect, color: Color32) {
     }
 }
 
-/// The text of a small label on the ruler, and the size of the label around it.
-fn pill_text(painter: &egui::Painter, palette: &Palette, text: String) -> (Arc<Galley>, Vec2) {
-    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), palette.surface);
-    let size = galley.size() + vec2(12.0, 5.0);
-    (galley, size)
-}
-
-fn paint_pill(painter: &egui::Painter, palette: &Palette, rect: Rect, galley: Arc<Galley>) {
-    painter.rect_filled(rect, 4.0, palette.text);
-    painter.galley(rect.min + vec2(6.0, 2.5), galley, palette.surface);
-}
-
 /// A small label on the ruler, in the colours that stand out most from it.
 fn draw_pill(painter: &egui::Painter, palette: &Palette, area: Rect, x: f32, text: String) {
-    let (galley, size) = pill_text(painter, palette, text);
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), palette.surface);
+    let size = galley.size() + vec2(12.0, 5.0);
     let left = (x - size.x / 2.0)
         .min(area.right() - size.x)
         .max(area.left());
     let rect = Rect::from_min_size(pos2(left, area.center().y - size.y / 2.0), size);
-    paint_pill(painter, palette, rect, galley);
+    painter.rect_filled(rect, 4.0, palette.text);
+    painter.galley(rect.min + vec2(6.0, 2.5), galley, palette.surface);
 }
 
 /// A label's fill, words and outline on the ruler. Most are quiet, sitting back on the tinted
@@ -1645,9 +1632,8 @@ fn dashed_outline(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
     painter.extend(Shape::dashed_line(&corners, stroke, 6.0, 5.0));
 }
 
-/// A dashed lane that says a clip can be dropped here to make a new track. It only ever
-/// offers what works, so it names text and audio once those tracks exist. These only show on a
-/// single track, as [`TrackLayout::has_lanes`] says.
+/// A dashed lane that says what can be added or dropped here to make a new track. These only
+/// show on a single track, as [`TrackLayout::has_lanes`] says.
 fn draw_new_track_lane(painter: &egui::Painter, palette: &Palette, lane: Rect, hint: &str) {
     dashed_outline(painter, lane, Stroke::new(1.0, palette.border_strong));
     let left = lane.left() + 10.0;
@@ -1858,8 +1844,6 @@ fn clip_flyouts(
     beside
 }
 
-/// The menu that opens on a clip or a gap, reporting what was picked from it. Also returns where
-/// any part open beside it is on screen.
 /// The clip's menu, opened from somewhere other than the timeline, such as the picture. Returns
 /// what was picked and whether it is still open.
 pub fn clip_menu_at(
@@ -1886,17 +1870,7 @@ pub fn clip_menu_at(
                 beside = flyout;
             })
         });
-    let frame = shown.response.rect.expand(MENU_FRAME_ROOM);
-    let clicked_at = ui.input(|input| {
-        input
-            .pointer
-            .any_click()
-            .then(|| input.pointer.interact_pos())
-            .flatten()
-    });
-    let outside = clicked_at.is_some_and(|at| {
-        !frame.contains(at) && !beside.is_some_and(|rect: Rect| rect.contains(at))
-    });
+    let outside = clicked_outside(ui, shown.response.rect, beside);
     let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
     let open = picked.is_none() && !(outside && !just_opened) && !escape;
     if !open {
@@ -1905,6 +1879,22 @@ pub fn clip_menu_at(
     (picked, open)
 }
 
+/// Whether a click landed outside a menu and whatever is open beside it.
+fn clicked_outside(ui: &egui::Ui, menu: Rect, beside: Option<Rect>) -> bool {
+    let clicked_at = ui.input(|input| {
+        input
+            .pointer
+            .any_click()
+            .then(|| input.pointer.interact_pos())
+            .flatten()
+    });
+    clicked_at.is_some_and(|at| {
+        !menu.expand(MENU_FRAME_ROOM).contains(at) && !beside.is_some_and(|rect| rect.contains(at))
+    })
+}
+
+/// The menu that opens on a clip or a gap, reporting what was picked from it. Also returns where
+/// any part open beside it is on screen.
 fn timeline_menu(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -2338,7 +2328,6 @@ pub fn timeline(
         .then(|| ui.input(|input| input.pointer.latest_pos()))
         .flatten();
     let hover_time = pointer_over.map(|pointer| Ticks(scale.time_at(pointer.x).0.max(0)));
-    state.hover_time = hover_time;
 
     // Wheel over the timeline: Ctrl zooms. Otherwise a wheel moves through tracks that don't
     // all fit, or else along the timeline. Sideways scrolling is always along the timeline.
@@ -2566,10 +2555,10 @@ pub fn timeline(
             palette.accent.gamma_multiply(PROJECT_TINT),
         );
     }
-    if let Some(selected) = view
+    let selected = view
         .selected
-        .and_then(|id| clips.iter().find(|clip| clip.id == id))
-    {
+        .and_then(|id| clips.iter().find(|clip| clip.id == id));
+    if let Some(selected) = selected {
         let band = Rect::from_min_max(
             pos2(
                 scale.x_of(selected.start).max(rect.left()),
@@ -2810,10 +2799,7 @@ pub fn timeline(
     if trim_tags.is_none() {
         state.trim_readout = None;
     }
-    if let Some(selected) = view
-        .selected
-        .and_then(|id| clips.iter().find(|clip| clip.id == id))
-    {
+    if let Some(selected) = selected {
         let middle = Ticks((selected.start.0 + selected.end.0) / 2);
         let x = scale.x_of(middle);
         if x > rect.left() && x < rect.right() {
@@ -2860,7 +2846,7 @@ pub fn timeline(
     let on_something = pointer_over.is_some_and(|hover| {
         on_gap_button
             || !response.hovered()
-            || (area.contains(hover) && clip_at(clips, &layout, &scale, hover).is_some())
+            || hovered_part.is_some()
             || on_playhead(
                 hover,
                 scale.x_of(view.position),
@@ -2910,17 +2896,7 @@ pub fn timeline(
             .show(|ui| {
                 let (picked, beside) = timeline_menu(ui, palette, view, target, (flyouts, changes));
                 *menu = picked;
-                let frame = ui.min_rect().expand(MENU_FRAME_ROOM);
-                let clicked_at = ui.input(|input| {
-                    input
-                        .pointer
-                        .any_click()
-                        .then(|| input.pointer.interact_pos())
-                        .flatten()
-                });
-                let outside = clicked_at.is_some_and(|at| {
-                    !frame.contains(at) && !beside.is_some_and(|rect| rect.contains(at))
-                });
+                let outside = clicked_outside(ui, ui.min_rect(), beside);
                 if picked.is_some() || (outside && !just_opened) {
                     ui.close();
                 }

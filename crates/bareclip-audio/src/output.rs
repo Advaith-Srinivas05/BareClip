@@ -34,10 +34,6 @@ impl OutputState {
         self.paused.store(paused, Ordering::Release);
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
-    }
-
     /// Throws away queued audio and restarts the played count.
     pub fn request_flush(&self) {
         self.flush.store(true, Ordering::Release);
@@ -107,13 +103,13 @@ pub struct AudioOutput {
     _stream: cpal::Stream,
     sample_rate: u32,
     state: Arc<OutputState>,
-    producer: Option<Producer<f32>>,
 }
 
 impl AudioOutput {
     /// Opens the default sound output, starting paused. Fails on computers with no
-    /// output device, in which case playback falls back to a silent clock.
-    pub fn open() -> Result<Self, String> {
+    /// output device, in which case playback falls back to a silent clock. What goes into the
+    /// queue that comes with it is heard.
+    pub fn open() -> Result<(Self, Producer<f32>), String> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -142,12 +138,12 @@ impl AudioOutput {
             .play()
             .map_err(|error| format!("The sound output could not start: {error}"))?;
 
-        Ok(Self {
+        let output = Self {
             _stream: stream,
             sample_rate,
             state,
-            producer: Some(producer),
-        })
+        };
+        Ok((output, producer))
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -156,11 +152,6 @@ impl AudioOutput {
 
     pub fn state(&self) -> Arc<OutputState> {
         self.state.clone()
-    }
-
-    /// Hands over the end of the queue that audio is written into.
-    pub fn take_producer(&mut self) -> Option<Producer<f32>> {
-        self.producer.take()
     }
 }
 

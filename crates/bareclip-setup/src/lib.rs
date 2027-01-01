@@ -162,7 +162,7 @@ mod browse {
     };
     use std::path::Path;
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM},
         Graphics::Gdi::MapWindowPoints,
         System::{
             ApplicationInstallationAndServicing::{MSIHANDLE, MsiGetPropertyW, MsiSetPropertyW},
@@ -187,9 +187,6 @@ mod browse {
     const HEADING: i32 = 0x3742;
     /// How far inside the box's edge its text starts.
     const BOX_TEXT_INSET: i32 = 3;
-    const ERROR_SUCCESS: u32 = 0;
-    const ERROR_MORE_DATA: u32 = 234;
-    const MAX_PATH: usize = 260;
 
     /// What the window's callback keeps between calls.
     struct Browsing {
@@ -220,7 +217,7 @@ mod browse {
         if item.is_null() {
             return None;
         }
-        let mut path = [0u16; MAX_PATH];
+        let mut path = [0u16; MAX_PATH as usize];
         // SAFETY: the buffer is MAX_PATH long, as this call needs.
         let found = unsafe { SHGetPathFromIDListW(item, path.as_mut_ptr()) } != 0;
         found.then(|| from_wide(&path))
@@ -349,7 +346,7 @@ mod browse {
             typed: None,
         };
         let title = wide("Select a folder in the list below, then click OK.");
-        let mut name = [0u16; MAX_PATH];
+        let mut name = [0u16; MAX_PATH as usize];
         let info = BROWSEINFOW {
             // The installer's page is in front, having just had Browse pressed.
             // SAFETY: no arguments.
@@ -382,7 +379,7 @@ mod browse {
 
     fn property(install: MSIHANDLE, name: &str) -> String {
         let name = wide(name);
-        let mut value = vec![0u16; MAX_PATH];
+        let mut value = vec![0u16; MAX_PATH as usize];
         let mut length = value.len() as u32;
         // SAFETY: the buffer is `length` units long, and the call says how many it needs.
         let mut result =

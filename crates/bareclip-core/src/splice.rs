@@ -130,13 +130,6 @@ impl FrameIndex {
         })
     }
 
-    /// Display time of the first frame.
-    pub fn start_pts(&self) -> i64 {
-        self.display_order
-            .first()
-            .map_or(0, |&index| self.frames[index].pts)
-    }
-
     /// The display time of the frame on screen at `pts`.
     pub fn frame_at(&self, pts: i64) -> Option<i64> {
         let position = self

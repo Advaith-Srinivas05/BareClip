@@ -15,7 +15,7 @@ use cpal::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
-/// How much sound the queue holds before the oldest is lost, in seconds. Far more than the
+/// How much sound the queue holds before new sound is lost, in seconds. Far more than the
 /// recording ever lets wait.
 const QUEUE_SECONDS: usize = 4;
 const CHANNELS: usize = 2;

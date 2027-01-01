@@ -116,7 +116,7 @@ const MEDIA: MediaId = MediaId(1);
 
 /// What a background read of the open file sends back.
 enum Arrived {
-    Frames(Result<FrameIndex, String>),
+    Frames(Option<FrameIndex>),
     Cover(Option<bareclip_core::picture::StillPicture>),
 }
 
@@ -129,7 +129,6 @@ struct OpenFile {
     frames: Option<FrameIndex>,
     /// A sound file's cover, once read, or `None` when it has none.
     cover: Option<TextureHandle>,
-    cover_read: bool,
     arrivals: Option<Receiver<Arrived>>,
     /// Stops the background reads when another file opens.
     cancel: Arc<AtomicBool>,
@@ -440,8 +439,7 @@ impl Viewer {
                 let cover = bareclip_media::read_cover(&path).ok().flatten();
                 let _ = sender.send(Arrived::Cover(cover));
             } else {
-                let frames = bareclip_media::scan_frames(&path, &stop, |_| {})
-                    .map_err(|error| error.to_string());
+                let frames = bareclip_media::scan_frames(&path, &stop, |_| {}).ok();
                 let _ = sender.send(Arrived::Frames(frames));
             }
             repaint.request_repaint();
@@ -452,7 +450,6 @@ impl Viewer {
             clip,
             frames: None,
             cover: None,
-            cover_read: false,
             arrivals: Some(arrivals),
             cancel,
             reader: Some(reader),
@@ -781,12 +778,8 @@ impl Viewer {
 
     /// The file's name, for the title strip.
     fn name(&self) -> String {
-        let path = self
-            .file
-            .as_ref()
-            .map(|file| file.info.path.as_path())
-            .or(self.failed.as_ref().map(|failed| failed.path.as_path()));
-        path.and_then(Path::file_name)
+        self.current_path()
+            .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
@@ -803,7 +796,7 @@ impl Viewer {
 
         self.take_saved_picture(&ctx);
         self.take_folder();
-        self.poll_trimmer(&ctx);
+        self.poll_trimmer();
         self.keep_within_trim();
 
         let whole = ui.max_rect();
@@ -909,9 +902,6 @@ impl Viewer {
         } else {
             Rect::NOTHING
         };
-        // The arrows to the files either side come and go with the pill. Trimming keeps to
-        // the file on screen, so they don't show.
-        let arrows = if trimming { 0.0 } else { pill_appears };
 
         self.video_area(ui, palette, video);
         if let Some(card) = card {
@@ -922,7 +912,9 @@ impl Viewer {
             );
             self.info_panel(ui, palette, card);
         }
-        if arrows > 0.0 {
+        // The arrows to the files either side come and go with the pill. Trimming keeps to the
+        // file on screen, so they don't show.
+        if pill_appears > 0.0 {
             // A card lying over the picture keeps the arrows to its left.
             let arrows_area = match card {
                 Some(card) if card.left() < video.right() => {
@@ -931,7 +923,7 @@ impl Viewer {
                 _ => video,
             };
             ui.scope(|ui| {
-                ui.multiply_opacity(arrows);
+                ui.multiply_opacity(pill_appears);
                 self.edge_arrows(ui, palette, arrows_area);
             });
         }
@@ -956,7 +948,7 @@ impl Viewer {
             self.title_strip(ui, palette, title_now, overlay);
         }
         if trimming {
-            bars::bar_backdrop(ui, palette, bottom, false, "viewer_bottom_bar");
+            bars::bar_backdrop(ui, palette, bottom, false);
             self.trim_bar(ui, palette, bottom, video.x_range());
         } else if bottom_shown > 0.0 {
             let bottom_now = bottom.translate(vec2(0.0, bottom.height() * (1.0 - bottom_shown)));
@@ -1102,32 +1094,26 @@ impl Viewer {
         let Some(file) = &mut self.file else {
             return;
         };
-        let Some(arrivals) = &file.arrivals else {
+        let arrivals = file.arrivals.as_ref();
+        let Some(arrived) = arrivals.and_then(|arrivals| arrivals.try_recv().ok()) else {
             return;
         };
-        let mut finished = false;
-        while let Ok(arrived) = arrivals.try_recv() {
-            match arrived {
-                Arrived::Frames(Ok(frames)) => file.frames = Some(frames),
-                // Playing doesn't need the frame table, so a file that can't be scanned still
-                // plays, stepping by its frame rate.
-                Arrived::Frames(Err(_)) => {}
-                Arrived::Cover(cover) => {
-                    file.cover_read = true;
-                    file.cover = cover.map(|cover| {
-                        let image = egui::ColorImage::from_rgba_premultiplied(
-                            [cover.width as usize, cover.height as usize],
-                            &cover.rgba,
-                        );
-                        ctx.load_texture("viewer-cover", image, TextureOptions::LINEAR)
-                    });
-                }
+        match arrived {
+            // Playing doesn't need the frame table, so a file that can't be scanned still plays,
+            // stepping by its frame rate.
+            Arrived::Frames(frames) => file.frames = frames,
+            Arrived::Cover(cover) => {
+                file.cover = cover.map(|cover| {
+                    let image = egui::ColorImage::from_rgba_premultiplied(
+                        [cover.width as usize, cover.height as usize],
+                        &cover.rgba,
+                    );
+                    ctx.load_texture("viewer-cover", image, TextureOptions::LINEAR)
+                });
             }
-            finished = true;
         }
-        if finished {
-            file.arrivals = None;
-        }
+        // Each file's reader sends one thing.
+        file.arrivals = None;
     }
 
     /// Whether the pill shows. Any movement of the mouse brings it, and it goes once the mouse
@@ -1561,7 +1547,6 @@ impl Viewer {
         let words = format!("Saved {name}");
         match Note::new(&icons::CIRCLE_CHECK, palette.success, &words)
             .actions(&["Show in folder"])
-            .closable()
             .show(ui, palette, area, top)
         {
             NotePress::Action(_) => show_in_folder(&path),
@@ -1648,9 +1633,7 @@ impl Viewer {
         let Some(notice) = self.notice.clone() else {
             return;
         };
-        if Note::new(&icons::CIRCLE_ALERT, palette.danger, &notice)
-            .closable()
-            .show(ui, palette, area, top)
+        if Note::new(&icons::CIRCLE_ALERT, palette.danger, &notice).show(ui, palette, area, top)
             == NotePress::Close
         {
             self.notice = None;
@@ -1707,10 +1690,7 @@ fn since_process_start() -> Option<Duration> {
             Threading::{GetCurrentProcess, GetProcessTimes},
         },
     };
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
+    let zero = FILETIME::default();
     let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
     // SAFETY: every pointer is to a local that outlives the calls.
     let read = unsafe {

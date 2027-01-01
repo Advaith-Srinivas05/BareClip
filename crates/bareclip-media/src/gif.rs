@@ -16,7 +16,7 @@ use ffmpeg_next::{Rational, codec, encoder, ffi, format, format::Pixel, frame, s
 use crate::{
     error::MediaError,
     export::{claim_file, claim_temporary},
-    full::{VideoSettings, coefficients_of},
+    full::{VideoSettings, coefficients_of, packed_rows},
 };
 
 /// How finely colours are counted, per channel of red, green and blue.
@@ -47,34 +47,21 @@ const BAYER: [[i32; 8]; 8] = [
 /// bands, and 8 made the pattern itself show up on dark surfaces.
 const DITHER_SPREAD: i32 = 3;
 
-fn cell_of(r: u8, g: u8, b: u8) -> usize {
+/// The cell a colour falls in, counting `BITS` of each channel.
+fn cell_of<const BITS: usize>(r: u8, g: u8, b: u8) -> usize {
     (usize::from(r) >> (8 - BITS)) << (2 * BITS)
         | (usize::from(g) >> (8 - BITS)) << BITS
         | (usize::from(b) >> (8 - BITS))
 }
 
-/// The middle of a counting cell, as a colour.
-fn cell_colour(index: usize) -> [u8; 3] {
+/// The middle of a cell, as a colour.
+fn cell_colour<const BITS: usize>(index: usize) -> [u8; 3] {
     let centre = |level: usize| ((level << (8 - BITS)) + (1 << (7 - BITS))) as u8;
+    let last = (1 << BITS) - 1;
     [
         centre(index >> (2 * BITS)),
-        centre((index >> BITS) & (LEVELS - 1)),
-        centre(index & (LEVELS - 1)),
-    ]
-}
-
-fn table_cell_of(r: u8, g: u8, b: u8) -> usize {
-    (usize::from(r) >> (8 - TABLE_BITS)) << (2 * TABLE_BITS)
-        | (usize::from(g) >> (8 - TABLE_BITS)) << TABLE_BITS
-        | (usize::from(b) >> (8 - TABLE_BITS))
-}
-
-fn table_cell_colour(index: usize) -> [u8; 3] {
-    let centre = |level: usize| ((level << (8 - TABLE_BITS)) + (1 << (7 - TABLE_BITS))) as u8;
-    [
-        centre(index >> (2 * TABLE_BITS)),
-        centre((index >> TABLE_BITS) & (TABLE_LEVELS - 1)),
-        centre(index & (TABLE_LEVELS - 1)),
+        centre((index >> BITS) & last),
+        centre(index & last),
     ]
 }
 
@@ -110,7 +97,7 @@ impl Totals {
                     if count == 0 {
                         continue;
                     }
-                    let [cr, cg, cb] = cell_colour(index).map(i64::from);
+                    let [cr, cg, cb] = cell_colour::<BITS>(index).map(i64::from);
                     let cell = at(r + 1, g + 1, b + 1);
                     totals.pixels[cell] += count;
                     totals.red[cell] += count * cr;
@@ -278,12 +265,12 @@ impl<'a> NearestTable<'a> {
     }
 
     fn nearest(&mut self, r: u8, g: u8, b: u8) -> u8 {
-        let cell = table_cell_of(r, g, b);
+        let cell = cell_of::<TABLE_BITS>(r, g, b);
         let known = self.cells[cell];
         if known != Self::UNKNOWN {
             return known as u8;
         }
-        let colour = table_cell_colour(cell);
+        let colour = cell_colour::<TABLE_BITS>(cell);
         let found = self
             .palette
             .iter()
@@ -441,22 +428,10 @@ impl GifWriter {
     pub fn write_picture(&mut self, picture: &Yuv420) -> Result<(), MediaError> {
         self.convert_to_rgb(picture)?;
         let (width, height) = (self.width as usize, self.height as usize);
-        let stride = self.rgb.stride(0);
-        for row in 0..height {
-            for [r, g, b] in self.rgb.data(0)[row * stride..][..width * 3]
-                .as_chunks::<3>()
-                .0
-            {
-                self.histogram[cell_of(*r, *g, *b)] += 1;
-            }
+        let tight = packed_rows(&self.rgb, 0, width * 3, height);
+        for [r, g, b] in tight.as_chunks::<3>().0 {
+            self.histogram[cell_of::<BITS>(*r, *g, *b)] += 1;
         }
-        let tight: Vec<u8> = (0..height)
-            .flat_map(|row| {
-                self.rgb.data(0)[row * stride..][..width * 3]
-                    .iter()
-                    .copied()
-            })
-            .collect();
         self.pictures_file()?.write_all(&tight)?;
         self.shown_for.push(1);
         Ok(())
@@ -593,7 +568,7 @@ mod tests {
     fn histogram_of(colours: &[([u8; 3], u32)]) -> Vec<u32> {
         let mut histogram = vec![0; CELLS];
         for ([r, g, b], count) in colours {
-            histogram[cell_of(*r, *g, *b)] += count;
+            histogram[cell_of::<BITS>(*r, *g, *b)] += count;
         }
         histogram
     }
@@ -636,8 +611,8 @@ mod tests {
         let mut histogram = vec![0; CELLS];
         for first in 0..LEVELS {
             for second in 0..LEVELS {
-                histogram[cell_of((first * 4) as u8, (second * 4) as u8, 0)] = 1000;
-                histogram[cell_of(0, (first * 4) as u8, (second * 4) as u8)] = 1;
+                histogram[cell_of::<BITS>((first * 4) as u8, (second * 4) as u8, 0)] = 1000;
+                histogram[cell_of::<BITS>(0, (first * 4) as u8, (second * 4) as u8)] = 1;
             }
         }
 

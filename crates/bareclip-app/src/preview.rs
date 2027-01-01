@@ -281,13 +281,8 @@ impl Preview {
         let position = self.position(timeline);
         self.sharp = sharp;
         self.slots.retain(|slot| !changed.contains(&slot.media));
-        if self
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| changed.contains(&prepared.media))
-        {
-            self.prepared = None;
-        }
+        self.prepared
+            .take_if(|prepared| changed.contains(&prepared.media));
         if self
             .current
             .is_some_and(|(_, media)| changed.contains(&media))
@@ -300,13 +295,7 @@ impl Preview {
     /// Closes every player of this video, so that its file is free to be deleted or moved.
     pub fn close(&mut self, media: MediaId) {
         self.slots.retain(|slot| slot.media != media);
-        if self
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.media == media)
-        {
-            self.prepared = None;
-        }
+        self.prepared.take_if(|prepared| prepared.media == media);
         if self.current.is_some_and(|(_, current)| current == media) {
             self.current = None;
         }
@@ -419,13 +408,9 @@ impl Preview {
     /// Moves on to the prepared player if it is ready for exactly this clip and moment. A
     /// player for the same video isn't needed any more, because this one has taken over.
     fn take_prepared(&mut self, clip: ClipId, source_time: Ticks) -> bool {
-        let matches = self.prepared.as_ref().is_some_and(|prepared| {
+        let Some(mut prepared) = self.prepared.take_if(|prepared| {
             prepared.clip == clip && prepared.player.prepared_for() == Some(source_time)
-        });
-        if !matches {
-            return false;
-        }
-        let Some(mut prepared) = self.prepared.take() else {
+        }) else {
             return false;
         };
         self.pause_all();

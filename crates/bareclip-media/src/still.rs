@@ -11,7 +11,7 @@ use ffmpeg_next::{
     software::scaling::{Context as Scaler, Flags},
 };
 
-use crate::{error::MediaError, turn::Orientation};
+use crate::{error::MediaError, full::packed_rows, turn::Orientation};
 
 /// The longest side kept in memory. It is larger than any finished video can be, so nothing is
 /// lost, and a huge photo doesn't take up gigabytes on the GPU.
@@ -128,12 +128,7 @@ fn to_still(decoded: &frame::Video) -> Result<StillPicture, MediaError> {
     let mut converted = frame::Video::empty();
     scaler.run(decoded, &mut converted)?;
 
-    let row = width as usize * 4;
-    let stride = converted.stride(0);
-    let mut rgba = Vec::with_capacity(row * height as usize);
-    for line in converted.data(0).chunks(stride).take(height as usize) {
-        rgba.extend_from_slice(&line[..row]);
-    }
+    let mut rgba = packed_rows(&converted, 0, width as usize * 4, height as usize);
     premultiply(&mut rgba);
 
     let orientation = Orientation::of(decoded);

@@ -1,10 +1,13 @@
 //! Turns pictures of the screen, which Windows gives as blue, green, red and alpha bytes, into
 //! the video colours a recording is written in.
 
-use bareclip_core::picture::{ColorFormat, ColorMatrix};
+use bareclip_core::picture::{ColorFormat, ColorMatrix, Yuv420};
 use ffmpeg_next::{ffi, format::Pixel, frame, software::scaling};
 
-use crate::{MediaError, full::coefficients_of};
+use crate::{
+    MediaError,
+    full::{coefficients_of, view_of},
+};
 
 /// A picture in video colours, owned, ready for a `VideoWriter`.
 pub struct ScreenPicture {
@@ -16,20 +19,12 @@ impl ScreenPicture {
         (self.frame.width(), self.frame.height())
     }
 
-    pub fn view(&self) -> bareclip_core::picture::Yuv420<'_> {
-        bareclip_core::picture::Yuv420 {
-            width: self.frame.width(),
-            height: self.frame.height(),
-            y: self.frame.data(0),
-            y_stride: self.frame.stride(0),
-            u: self.frame.data(1),
-            v: self.frame.data(2),
-            uv_stride: self.frame.stride(1),
-            color: ColorFormat {
-                matrix: ColorMatrix::Bt709,
-                full_range: false,
-            },
-        }
+    pub fn view(&self) -> Yuv420<'_> {
+        let color = ColorFormat {
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+        };
+        view_of(&self.frame, color)
     }
 }
 

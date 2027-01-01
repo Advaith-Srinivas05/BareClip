@@ -6,7 +6,7 @@
 //! the clock by filling the gap with silence.
 
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,7 +22,7 @@ use bareclip_media::{
 };
 use rtrb::Consumer;
 
-use crate::{Picture, ScreenCapture};
+use crate::Picture;
 
 /// How far a sound track may fall behind the clock, in seconds, before silence fills it. More
 /// than the sound card's own delay, so real sound that is merely late isn't mistaken for silence.
@@ -38,16 +38,6 @@ pub trait PictureSource: Send {
     fn latest(&self) -> Option<(Picture, u64)>;
     /// The size it started at.
     fn size(&self) -> (u32, u32);
-}
-
-impl PictureSource for ScreenCapture {
-    fn latest(&self) -> Option<(Picture, u64)> {
-        ScreenCapture::latest(self)
-    }
-
-    fn size(&self) -> (u32, u32) {
-        ScreenCapture::size(self)
-    }
 }
 
 /// One sound track to record: stereo at `rate` coming out of `queue`.
@@ -88,19 +78,11 @@ struct Control {
     muted: Vec<AtomicBool>,
 }
 
-/// What a finished recording holds.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScreenReport {
-    pub path: PathBuf,
-    pub seconds: f64,
-    pub encoder: String,
-}
-
 /// A screen recording under way. Dropping it without stopping finishes the file anyway.
 pub struct ScreenRecording {
     control: Arc<Control>,
     frame_rate: u32,
-    worker: Option<JoinHandle<Result<ScreenReport, MediaError>>>,
+    worker: Option<JoinHandle<Result<f64, MediaError>>>,
 }
 
 /// H.264 needs even sizes.
@@ -120,28 +102,11 @@ struct TrackIn {
 impl ScreenRecording {
     /// Starts recording. Anything already waiting in the sound queues was heard before this
     /// started, so it is left out. Fails if the file can't be made or no encoder works.
+    ///
+    /// Started `paused`, it opens the file and encoder but records nothing until
+    /// `set_paused(false)`. Opening an encoder can take a second, so this lets a recording begin
+    /// at an exact moment, such as when a video starts to move.
     pub fn start(
-        path: &Path,
-        pictures: Box<dyn PictureSource>,
-        sounds: Vec<SoundFeed>,
-        settings: ScreenSettings,
-    ) -> Result<Self, MediaError> {
-        Self::start_with(path, pictures, sounds, settings, false)
-    }
-
-    /// Opens the file and encoder like `start`, but records nothing until `set_paused(false)`.
-    /// Opening an encoder can take a second, so this lets a recording begin at an exact moment,
-    /// such as when a video starts to move.
-    pub fn start_paused(
-        path: &Path,
-        pictures: Box<dyn PictureSource>,
-        sounds: Vec<SoundFeed>,
-        settings: ScreenSettings,
-    ) -> Result<Self, MediaError> {
-        Self::start_with(path, pictures, sounds, settings, true)
-    }
-
-    fn start_with(
         path: &Path,
         pictures: Box<dyn PictureSource>,
         sounds: Vec<SoundFeed>,
@@ -166,8 +131,6 @@ impl ScreenRecording {
                 width: size.0,
                 height: size.1,
                 frame_rate: (fps as i32, 1),
-                // Only for encoders that aim at a bit rate: a tenth of a bit for each pixel.
-                bit_rate: (f64::from(size.0) * f64::from(size.1) * f64::from(fps) * 0.1) as usize,
                 sound_tracks: sounds
                     .iter()
                     .map(|feed| SoundLabel {
@@ -223,7 +186,6 @@ impl ScreenRecording {
                     shown_any: false,
                 },
                 &shared,
-                path,
             )
         });
         match started.recv() {
@@ -236,10 +198,7 @@ impl ScreenRecording {
                 let _ = worker.join();
                 Err(error)
             }
-            Err(_) => match worker.join() {
-                Ok(Err(error)) => Err(error),
-                _ => Err(MediaError::Cancelled),
-            },
+            Err(_) => Err(MediaError::Cancelled),
         }
     }
 
@@ -278,12 +237,12 @@ impl ScreenRecording {
         self.worker.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
-    /// Writes what is still waiting and finishes the file.
-    pub fn stop(mut self) -> Result<ScreenReport, MediaError> {
+    /// Writes what is still waiting and finishes the file. Gives its length in seconds.
+    pub fn stop(mut self) -> Result<f64, MediaError> {
         self.finish()
     }
 
-    fn finish(&mut self) -> Result<ScreenReport, MediaError> {
+    fn finish(&mut self) -> Result<f64, MediaError> {
         self.control.stop.store(true, Ordering::Release);
         match self.worker.take().map(JoinHandle::join) {
             Some(Ok(result)) => result,
@@ -392,11 +351,7 @@ impl Recorder {
     }
 }
 
-fn record(
-    mut recorder: Recorder,
-    control: &Control,
-    path: PathBuf,
-) -> Result<ScreenReport, MediaError> {
+fn record(mut recorder: Recorder, control: &Control) -> Result<f64, MediaError> {
     let started = Instant::now();
     let mut paused_for = Duration::ZERO;
     let mut paused_since: Option<Instant> = None;
@@ -429,20 +384,15 @@ fn record(
         }
         thread::sleep(LOOK_EVERY);
     }
-    let encoder = recorder.writer.encoder_name().to_owned();
     recorder.writer.finish()?;
-    Ok(ScreenReport {
-        path,
-        seconds: frames as f64 / f64::from(recorder.fps),
-        encoder,
-    })
+    Ok(frames as f64 / f64::from(recorder.fps))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rtrb::RingBuffer;
-    use std::sync::Mutex;
+    use std::{path::PathBuf, sync::Mutex};
 
     /// Stands in for the screen: a picture whose colour changes when told to.
     struct MadeUp {
@@ -472,7 +422,6 @@ mod tests {
                 width,
                 height,
                 bgra: [b, g, r, 255].repeat((width * height) as usize),
-                shown_at: 0,
             },
             count,
         ));
@@ -514,8 +463,9 @@ mod tests {
                 muted: false,
             },
         ];
-        let recording = ScreenRecording::start(&path, pictures, sounds, ScreenSettings::default())
-            .expect("it starts");
+        let recording =
+            ScreenRecording::start(&path, pictures, sounds, ScreenSettings::default(), false)
+                .expect("it starts");
         let started = Instant::now();
         let mut fed = 0_u64;
         while started.elapsed() < Duration::from_secs(2) {
@@ -530,8 +480,8 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let report = recording.stop().expect("it finishes");
-        assert!((report.seconds - 2.0).abs() < 0.15, "{report:?}");
+        let seconds = recording.stop().expect("it finishes");
+        assert!((seconds - 2.0).abs() < 0.15, "{seconds} s");
 
         let info = bareclip_media::probe(&path).expect("it can be read");
         assert_eq!((info.video.width, info.video.height), (320, 180));
@@ -560,6 +510,7 @@ mod tests {
             }),
             Vec::new(),
             ScreenSettings::default(),
+            false,
         )
         .expect("it starts");
         thread::sleep(Duration::from_millis(3000));
@@ -592,6 +543,7 @@ mod tests {
             }),
             Vec::new(),
             ScreenSettings::default(),
+            false,
         )
         .expect("it starts");
         thread::sleep(Duration::from_millis(300));
@@ -658,6 +610,7 @@ mod tests {
                 muted: false,
             }],
             ScreenSettings::default(),
+            false,
         )
         .expect("it starts");
         thread::sleep(Duration::from_millis(700));
@@ -665,8 +618,8 @@ mod tests {
         thread::sleep(Duration::from_millis(1000));
         recording.set_paused(false);
         thread::sleep(Duration::from_millis(700));
-        let report = recording.stop().expect("it finishes");
-        assert!((report.seconds - 1.4).abs() < 0.2, "{report:?}");
+        let seconds = recording.stop().expect("it finishes");
+        assert!((seconds - 1.4).abs() < 0.2, "{seconds} s");
         let info = bareclip_media::probe(&path).expect("it can be read");
         assert!((info.duration.as_seconds() - 1.4).abs() < 0.3);
     }
@@ -677,7 +630,7 @@ mod tests {
         let latest = Arc::new(Mutex::new(None));
         show(&latest, (160, 90), [0, 0, 255]);
         let (mut talking, queue) = RingBuffer::new(48_000 * 8);
-        let recording = ScreenRecording::start_paused(
+        let recording = ScreenRecording::start(
             &path,
             Box::new(MadeUp {
                 latest,
@@ -690,6 +643,7 @@ mod tests {
                 muted: false,
             }],
             ScreenSettings::default(),
+            true,
         )
         .expect("it starts");
         // Sound heard while waiting is left out, like a pause.
@@ -702,8 +656,8 @@ mod tests {
         assert_eq!(recording.seconds(), 0.0, "nothing yet");
         recording.set_paused(false);
         thread::sleep(Duration::from_millis(700));
-        let report = recording.stop().expect("it finishes");
-        assert!((report.seconds - 0.7).abs() < 0.15, "{report:?}");
+        let seconds = recording.stop().expect("it finishes");
+        assert!((seconds - 0.7).abs() < 0.15, "{seconds} s");
         assert!(
             loudest_between(&path, 0.0, 10.0) < 0.01,
             "the sound from before it went on is gone"
@@ -765,6 +719,7 @@ mod tests {
                 muted: true,
             }],
             ScreenSettings::default(),
+            false,
         )
         .expect("it starts");
         assert!(recording.is_muted(0));
@@ -807,18 +762,19 @@ mod tests {
         let window = crate::screen::tests::coloured_window([200, 40, 90], stop.clone())
             .recv_timeout(Duration::from_secs(10))
             .expect("the window shows");
-        let capture =
-            ScreenCapture::start(crate::Source::Window(window), false).expect("capture starts");
+        let capture = crate::ScreenCapture::start(crate::Source::Window(window), false)
+            .expect("capture starts");
         let path = folder("real").join("window.mp4");
         let recording = ScreenRecording::start(
             &path,
             Box::new(capture),
             Vec::new(),
             ScreenSettings::default(),
+            false,
         )
         .expect("it starts");
         thread::sleep(Duration::from_millis(1500));
-        let report = recording.stop().expect("it finishes");
+        let seconds = recording.stop().expect("it finishes");
         stop.store(true, Ordering::Release);
 
         // The colour the converter makes of it, which the file should hold, give or take what
@@ -847,7 +803,7 @@ mod tests {
                 "{got:?} against {wanted:?}"
             );
         }
-        assert!(report.seconds > 1.2, "{report:?}");
+        assert!(seconds > 1.2, "{seconds} s");
     }
 
     #[test]
@@ -861,6 +817,7 @@ mod tests {
             }),
             Vec::new(),
             ScreenSettings::default(),
+            false,
         )
         .expect("it starts");
         thread::sleep(Duration::from_millis(500));

@@ -27,6 +27,7 @@ use crate::{
     full::{OPENH264_MOST_BITS, collect},
     media_foundation::OpenEncoder,
     nal,
+    preview::threaded_context,
     probe::{discard_other_streams, join_problem, probe, to_time_base},
 };
 
@@ -285,10 +286,7 @@ fn open_encoder(
     video.set_max_b_frames(0);
     video.set_gop(u32::MAX >> 8);
     // Encoders with a quality setting reject or ignore a target bitrate.
-    let options = encoder_options(name);
-    if options.iter().next().is_none() {
-        video.set_bit_rate(source.bit_rate);
-    } else if name == "libopenh264" {
+    if name == "libopenh264" {
         // OpenH264 still wants one. Well above the source, so its fixed quality number decides.
         let target = (source.bit_rate as u64)
             .saturating_mul(4)
@@ -297,16 +295,14 @@ fn open_encoder(
     }
     // Leaving global headers off puts the settings inside the stream, so each
     // re-encoded section carries what a decoder needs to read it.
-    Ok((OpenEncoder::open(video, name, options)?, pixel))
+    let opened = OpenEncoder::open(video, name, encoder_options(name))?;
+    Ok((opened, pixel))
 }
 
 fn new_decoder(source: &SourceVideo) -> Result<decoder::Video, ffmpeg::Error> {
-    let mut context = codec::context::Context::from_parameters(source.parameters.clone())?;
-    context.set_threading(codec::threading::Config {
-        kind: codec::threading::Type::Frame,
-        count: 0,
-    });
-    let mut video = context.decoder().video()?;
+    let mut video = threaded_context(source.parameters.clone())?
+        .decoder()
+        .video()?;
     video.set_packet_time_base(source.time_base);
     Ok(video)
 }
@@ -359,26 +355,23 @@ struct Packaging {
 }
 
 fn packaging_for(codec: Id, extradata: &[u8]) -> Packaging {
+    let prefixed = |length_size: Option<usize>, units: Option<Vec<Vec<u8>>>| Packaging {
+        length_size,
+        source_settings: length_size
+            .zip(units)
+            .map(|(size, units)| nal::join_units(&units, size))
+            .unwrap_or_default(),
+    };
     let length_prefixed = nal::is_length_prefixed(extradata);
     match codec {
-        Id::H264 if length_prefixed => {
-            let length_size = nal::avc_length_size(extradata);
-            Packaging {
-                length_size,
-                source_settings: nal::avc_parameter_sets(extradata)
-                    .map(|units| nal::join_units(&units, length_size))
-                    .unwrap_or_default(),
-            }
-        }
-        Id::HEVC if length_prefixed => {
-            let length_size = nal::hevc_length_size(extradata);
-            Packaging {
-                length_size,
-                source_settings: nal::hevc_parameter_sets(extradata)
-                    .map(|units| nal::join_units(&units, length_size))
-                    .unwrap_or_default(),
-            }
-        }
+        Id::H264 if length_prefixed => prefixed(
+            nal::avc_length_size(extradata),
+            nal::avc_parameter_sets(extradata),
+        ),
+        Id::HEVC if length_prefixed => prefixed(
+            nal::hevc_length_size(extradata),
+            nal::hevc_parameter_sets(extradata),
+        ),
         Id::AV1 => Packaging {
             length_size: None,
             source_settings: extradata.get(4..).unwrap_or_default().to_vec(),
@@ -738,15 +731,12 @@ fn write_black(
     section_writer.finish_run(writer)
 }
 
-/// Encodes silent packets in an audio track's own format.
+/// Encodes silent packets in the format of an audio track, given its decoder.
 fn silent_packets(
-    parameters: &codec::Parameters,
+    source: &decoder::Audio,
     wanted_samples: i64,
-) -> Result<(Vec<Packet>, i64, i32), ffmpeg::Error> {
-    let source = codec::context::Context::from_parameters(parameters.clone())?
-        .decoder()
-        .audio()?;
-    let found = encoder::find(parameters.id()).ok_or(ffmpeg::Error::EncoderNotFound)?;
+) -> Result<(Vec<Packet>, i64), ffmpeg::Error> {
+    let found = encoder::find(source.id()).ok_or(ffmpeg::Error::EncoderNotFound)?;
     let format = found
         .audio()?
         .formats()
@@ -787,7 +777,7 @@ fn silent_packets(
         }
     }
     packets.truncate(wanted.max(0) as usize);
-    Ok((packets, frame_size, rate))
+    Ok((packets, frame_size))
 }
 
 /// Writes silence into every audio track up to the end of some dead space. A track
@@ -807,14 +797,14 @@ fn write_silence(until: Ticks, writer: &mut Writer) -> Result<(), MediaError> {
         if room <= 0 {
             continue;
         }
-        let rate = codec::context::Context::from_parameters(parameters.clone())
-            .and_then(|context| context.decoder().audio())
-            .map(|audio| audio.rate() as i32);
-        let Ok(rate) = rate else {
+        let source = codec::context::Context::from_parameters(parameters)
+            .and_then(|context| context.decoder().audio());
+        let Ok(source) = source else {
             continue;
         };
+        let rate = source.rate() as i32;
         let samples = rescale(room, time_base, Rational(1, rate));
-        let Ok((packets, frame_size, rate)) = silent_packets(&parameters, samples) else {
+        let Ok((packets, frame_size)) = silent_packets(&source, samples) else {
             continue;
         };
         let mut pts_samples = 0;
@@ -848,7 +838,10 @@ fn piece_first(piece: Piece) -> usize {
 }
 
 /// Copies a stream's identity from the source, such as its language and title.
-fn copy_stream_identity(input: &format::stream::Stream, output: &mut format::stream::StreamMut) {
+pub(crate) fn copy_stream_identity(
+    input: &format::stream::Stream,
+    output: &mut format::stream::StreamMut,
+) {
     output.set_metadata(input.metadata().to_owned());
     // SAFETY: both pointers come from live streams, and `disposition` is a plain
     // integer field that the muxer reads later.
@@ -902,7 +895,7 @@ struct ExportJob<'a> {
     keep_sound: bool,
 }
 
-fn clear_codec_tag(stream: &mut format::stream::StreamMut) {
+pub(crate) fn clear_codec_tag(stream: &mut format::stream::StreamMut) {
     // SAFETY: the parameters belong to this stream, and `codec_tag` is a plain field
     // the muxer reads when writing the header.
     unsafe {
@@ -1323,8 +1316,8 @@ fn load_source_video(path: &Path) -> Result<SourceVideo, MediaError> {
         } else {
             rate
         },
-        // Encoders without a quality setting use this. Staying above the source
-        // protects quality, and only short sections are ever encoded.
+        // OpenH264's target comes from this. Staying above the source protects
+        // quality, and only short sections are ever encoded.
         bit_rate: (declared.max(overall).max(2_000_000) as usize).saturating_mul(3) / 2,
         parameters,
     })

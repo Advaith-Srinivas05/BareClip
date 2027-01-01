@@ -31,7 +31,7 @@ const LIMIT_KNEE: f32 = 0.8;
 
 /// Keeps a mix from going over full scale, which would crackle. Anything quieter than the knee
 /// doesn't change at all.
-pub fn soft_limit(sample: f32) -> f32 {
+fn soft_limit(sample: f32) -> f32 {
     let size = sample.abs();
     if size <= LIMIT_KNEE {
         return sample;

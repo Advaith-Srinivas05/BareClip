@@ -4,7 +4,7 @@
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Rect, Response, Sense,
-    Stroke, StrokeKind, Ui, Widget, pos2, vec2,
+    Stroke, StrokeKind, Ui, Widget, pos2, text::TextWrapping, vec2,
 };
 
 use bareclip_core::canvas::{BACKGROUND_SWATCHES, Colour, colour_from_hex, colour_to_hex};
@@ -591,8 +591,6 @@ pub struct MenuItem<'a> {
     /// Leaves a tick's room empty, so an action lines up with ticked choices in its menu.
     tick_room: bool,
     width: Option<f32>,
-    /// Lets the width go below the usual menu width, for a menu of short choices.
-    short: bool,
 }
 
 impl<'a> MenuItem<'a> {
@@ -608,7 +606,6 @@ impl<'a> MenuItem<'a> {
             tick: None,
             tick_room: false,
             width: None,
-            short: false,
         }
     }
 
@@ -619,17 +616,10 @@ impl<'a> MenuItem<'a> {
         self
     }
 
-    /// Takes this width rather than the usual one, such as a dropdown's, from [`menu_width`].
+    /// Takes this width rather than the usual one: a dropdown's, from [`menu_width`], or a narrow
+    /// one for a menu of short choices such as speeds.
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
-        self
-    }
-
-    /// Takes this width even below the usual menu width, for a menu of short choices such as
-    /// speeds, which would otherwise be much wider than the button it opens from.
-    pub fn short(mut self, width: f32) -> Self {
-        self.width = Some(width);
-        self.short = true;
         self
     }
 
@@ -653,17 +643,8 @@ impl<'a> MenuItem<'a> {
     /// One choice among several, ticked if it is the current one.
     pub fn choice(palette: &'a Palette, label: &'a str, chosen: bool) -> Self {
         Self {
-            palette,
             icon: chosen.then_some(icons::CHECK),
-            label,
-            shortcut: "",
-            opens_more: false,
-            shape: None,
-            detail: "",
-            tick: None,
-            tick_room: false,
-            width: None,
-            short: false,
+            ..Self::new(palette, icons::CHECK, label, "")
         }
     }
 
@@ -723,17 +704,13 @@ fn menu_words(
     }
     job.wrap.max_width = room;
     job.wrap.max_rows = MENU_ITEM_ROWS;
-    job.wrap.overflow_character = Some('…');
     ui.painter().layout_job(job)
 }
 
 impl Widget for MenuItem<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let palette = self.palette;
-        let width = match self.width {
-            Some(width) if self.short => width,
-            width => width.unwrap_or(MENU_WIDTH).max(MENU_WIDTH),
-        };
+        let width = self.width.unwrap_or(MENU_WIDTH);
         let enabled = ui.is_enabled();
         let shortcut_colour = if enabled {
             palette.text_muted
@@ -1189,8 +1166,6 @@ pub fn beside_switch(row: Rect, width: f32, height: f32) -> Rect {
     )
 }
 
-/// A round colour to pick, with a ring around the chosen one. It shows the colour itself, so it
-/// sits outside the palette, and its name is what screen readers and tests go by.
 /// One of the nine places in a position grid.
 pub struct SpotButton<'a> {
     palette: &'a Palette,
@@ -1235,6 +1210,10 @@ impl Widget for SpotButton<'_> {
     }
 }
 
+pub fn colour32([red, green, blue]: Colour) -> Color32 {
+    Color32::from_rgb(red, green, blue)
+}
+
 /// Swatches, a colour code and a picker. Returns a colour if one was picked. `typed` keeps a code
 /// partway through being typed.
 pub fn colour_choices(
@@ -1244,19 +1223,13 @@ pub fn colour_choices(
     typed: &mut Option<String>,
 ) -> Option<Colour> {
     let mut picked = None;
-    let [red, green, blue] = current;
-    let shown = Color32::from_rgb(red, green, blue);
+    let shown = colour32(current);
     for row in BACKGROUND_SWATCHES.chunks(8) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (colour, name) in row {
-                let [red, green, blue] = *colour;
-                let swatch = ColourSwatch::new(
-                    palette,
-                    Color32::from_rgb(red, green, blue),
-                    name,
-                    *colour == current,
-                );
+                let swatch =
+                    ColourSwatch::new(palette, colour32(*colour), name, *colour == current);
                 if ui.add(swatch).clicked() {
                     picked = Some(*colour);
                 }
@@ -1294,6 +1267,8 @@ pub fn colour_choices(
     picked
 }
 
+/// A round colour to pick, with a ring around the chosen one. It shows the colour itself, so it
+/// sits outside the palette, and its name is what screen readers and tests go by.
 pub struct ColourSwatch<'a> {
     palette: &'a Palette,
     colour: Color32,
@@ -1333,6 +1308,33 @@ impl Widget for ColourSwatch<'_> {
     }
 }
 
+/// Gets a slider ready to fill the panel, in BareClip's colours, because the theme has no rail
+/// colour of its own that shows up on a raised surface.
+pub fn style_slider(ui: &mut Ui, palette: &Palette) {
+    let visuals = &mut ui.style_mut().visuals;
+    visuals.widgets.inactive.bg_fill = palette.border_strong;
+    visuals.widgets.hovered.bg_fill = palette.border_strong;
+    visuals.widgets.active.bg_fill = palette.border_strong;
+    visuals.selection.bg_fill = palette.accent;
+    ui.spacing_mut().slider_width = ui.available_width();
+}
+
+/// The box behind a control that holds a value, edged in the accent while it is hovered or focused.
+fn paint_field(ui: &Ui, rect: Rect, response: &Response, palette: &Palette) {
+    let border = if response.hovered() || response.has_focus() {
+        palette.accent
+    } else {
+        palette.border
+    };
+    ui.painter().rect(
+        rect,
+        f32::from(RADIUS),
+        palette.bg_app,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+}
+
 /// A box showing a name that opens for typing when clicked. It stays one width, cutting a long
 /// name short, so a long name can't push the controls beside it around.
 pub struct NameBar<'a> {
@@ -1360,26 +1362,13 @@ impl Widget for NameBar<'_> {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
         if ui.is_rect_visible(rect) {
             let palette = self.palette;
-            let border = if response.hovered() || response.has_focus() {
-                palette.accent
-            } else {
-                palette.border
-            };
-            ui.painter().rect(
-                rect,
-                f32::from(RADIUS),
-                palette.bg_app,
-                Stroke::new(1.0, border),
-                StrokeKind::Inside,
-            );
+            paint_field(ui, rect, &response, palette);
             let mut job = egui::text::LayoutJob::simple_singleline(
                 label.to_owned(),
                 FontId::new(NAME_BAR_TEXT, FontFamily::Proportional),
                 palette.text,
             );
-            job.wrap.max_width = self.width - NAME_BAR_PADDING * 2.0;
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
+            job.wrap = TextWrapping::truncate_at_width(self.width - NAME_BAR_PADDING * 2.0);
             let galley = ui.painter().layout_job(job);
             let text = pos2(
                 rect.left() + NAME_BAR_PADDING,
@@ -1437,24 +1426,10 @@ impl Widget for FolderBox<'_> {
             FontId::new(12.0, FontFamily::Proportional),
             palette.text,
         );
-        job.wrap.max_width = room.max(0.0);
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('…');
+        job.wrap = TextWrapping::truncate_at_width(room.max(0.0));
         let words = ui.painter().layout_job(job);
         if ui.is_rect_visible(rect) {
-            let border = if response.hovered() || response.has_focus() {
-                palette.accent
-            } else {
-                palette.border
-            };
-            ui.painter().rect(
-                rect,
-                f32::from(RADIUS),
-                palette.bg_app,
-                Stroke::new(1.0, border),
-                StrokeKind::Inside,
-            );
+            paint_field(ui, rect, &response, palette);
             let mut x = rect.left() + NAME_BAR_PADDING;
             icons::paint(
                 ui.painter(),
@@ -1518,25 +1493,13 @@ impl Widget for Dropdown<'_> {
             FontId::new(12.0, FontFamily::Proportional),
             self.palette.text,
         );
-        job.wrap.max_width = (self.width - NAME_BAR_PADDING * 2.0 - icon_size - ICON_GAP).max(0.0);
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('…');
+        job.wrap = TextWrapping::truncate_at_width(
+            (self.width - NAME_BAR_PADDING * 2.0 - icon_size - ICON_GAP).max(0.0),
+        );
         let words = ui.painter().layout_job(job);
         if ui.is_rect_visible(rect) {
             let palette = self.palette;
-            let border = if response.hovered() || response.has_focus() {
-                palette.accent
-            } else {
-                palette.border
-            };
-            ui.painter().rect(
-                rect,
-                f32::from(RADIUS),
-                palette.bg_app,
-                Stroke::new(1.0, border),
-                StrokeKind::Inside,
-            );
+            paint_field(ui, rect, &response, palette);
             ui.painter().galley(
                 pos2(
                     rect.left() + NAME_BAR_PADDING,
@@ -1563,6 +1526,49 @@ impl Widget for Dropdown<'_> {
         }
         response
     }
+}
+
+/// The box behind a tab, and the colours of its symbol and its words. A picked one is a raised
+/// card with the accent's bar down its edge, kept `inset` from the top and bottom.
+fn paint_tab(
+    ui: &Ui,
+    rect: Rect,
+    response: &Response,
+    palette: &Palette,
+    selected: bool,
+    inset: f32,
+) -> (Color32, Color32) {
+    let state = state_of(response);
+    let fill = match state {
+        State::Pressed => palette.text.gamma_multiply(GHOST_PRESSED),
+        State::Hover if !selected => palette.text.gamma_multiply(GHOST_HOVER),
+        _ if selected => palette.raised,
+        _ => Color32::TRANSPARENT,
+    };
+    let (symbol, words) = if selected {
+        (palette.accent, palette.text)
+    } else if state == State::Rest {
+        (palette.text_muted, palette.text_muted)
+    } else {
+        (palette.text, palette.text)
+    };
+    let look = Look {
+        fill,
+        stroke: Stroke::NONE,
+        content: words,
+    };
+    paint_box(ui, rect, f32::from(RADIUS), &look, response, palette);
+    if selected {
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                rect.left_top() + vec2(0.0, inset),
+                vec2(3.0, rect.height() - inset * 2.0),
+            ),
+            1.0,
+            palette.accent,
+        );
+    }
+    (symbol, words)
 }
 
 /// A tab in a list down the side of a dialog, with its symbol before its label. `name` is what
@@ -1602,37 +1608,7 @@ impl Widget for SideTab<'_> {
             return response;
         }
         let palette = self.palette;
-        let state = state_of(&response);
-        // Picked like a rail tab: a raised card with the accent's bar down its edge.
-        let fill = match state {
-            State::Pressed => palette.text.gamma_multiply(GHOST_PRESSED),
-            State::Hover if !selected => palette.text.gamma_multiply(GHOST_HOVER),
-            _ if selected => palette.raised,
-            _ => Color32::TRANSPARENT,
-        };
-        let (symbol_colour, text_colour) = if selected {
-            (palette.accent, palette.text)
-        } else if state == State::Rest {
-            (palette.text_muted, palette.text_muted)
-        } else {
-            (palette.text, palette.text)
-        };
-        let look = Look {
-            fill,
-            stroke: Stroke::NONE,
-            content: text_colour,
-        };
-        paint_box(ui, rect, f32::from(RADIUS), &look, &response, palette);
-        if selected {
-            ui.painter().rect_filled(
-                Rect::from_min_size(
-                    rect.left_top() + vec2(0.0, 8.0),
-                    vec2(3.0, rect.height() - 16.0),
-                ),
-                1.0,
-                palette.accent,
-            );
-        }
+        let (symbol_colour, text_colour) = paint_tab(ui, rect, &response, palette, selected, 8.0);
         let symbol = 16.0;
         let left = rect.left() + SETTINGS_ROW_PADDING;
         icons::paint(
@@ -1656,7 +1632,6 @@ impl Widget for SideTab<'_> {
     }
 }
 
-/// A tab on a tool rail, with its symbol above its label. `name` is what screen readers are told.
 /// A rail tab's name, centred, going onto a second line rather than past the rail's edges.
 fn rail_label(ui: &Ui, label: &str, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(
@@ -1678,8 +1653,9 @@ pub fn rail_scroll(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         .show(ui, add);
 }
 
-/// A tab on a tool rail. A compact one is its symbol alone, square, and says its name when
-/// hovered like any symbol-only button.
+/// A tab on a tool rail, with its symbol above its label. `name` is what screen readers are told.
+/// A compact one is its symbol alone, square, and says its name when hovered like any symbol-only
+/// button.
 pub fn rail_tab(
     ui: &mut Ui,
     palette: &Palette,
@@ -1706,37 +1682,8 @@ pub fn rail_tab(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let state = state_of(&response);
-    let fill = match state {
-        State::Pressed => palette.text.gamma_multiply(GHOST_PRESSED),
-        State::Hover if !selected => palette.text.gamma_multiply(GHOST_HOVER),
-        _ if selected => palette.raised,
-        _ => Color32::TRANSPARENT,
-    };
-    let (symbol_color, text_color) = if selected {
-        (palette.accent, palette.text)
-    } else if state == State::Rest {
-        (palette.text_muted, palette.text_muted)
-    } else {
-        (palette.text, palette.text)
-    };
-    let look = Look {
-        fill,
-        stroke: Stroke::NONE,
-        content: text_color,
-    };
-    paint_box(ui, rect, f32::from(RADIUS), &look, &response, palette);
-    if selected {
-        let inset = (rect.height() / 4.0).min(12.0);
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                rect.left_top() + vec2(0.0, inset),
-                vec2(3.0, rect.height() - inset * 2.0),
-            ),
-            1.0,
-            palette.accent,
-        );
-    }
+    let inset = (rect.height() / 4.0).min(12.0);
+    let (symbol_color, text_color) = paint_tab(ui, rect, &response, palette, selected, inset);
     // The symbol and its name sit together in the middle, however many lines the name takes.
     let top = rect.center().y - content / 2.0;
     icons::paint(
@@ -1768,6 +1715,30 @@ pub fn dialog_title(ui: &mut Ui, icon: &Icon, color: Color32, title: &str) {
         symbol(ui, icon, 20.0, color);
         ui.label(egui::RichText::new(title).font(fonts::strong(18.0)));
     });
+}
+
+/// Close, maximise or restore, and minimise, laid out from the right. Returns whether the middle
+/// one was clicked, because the player leaves full screen with it.
+pub fn window_buttons(ui: &mut Ui, palette: &Palette, size: f32, maximized: bool) -> bool {
+    let mut button = |icon, name, hint| {
+        ui.add(IconButton::new(palette, Kind::Ghost, icon, name).size(size, 16.0))
+            .on_hover_text(hint)
+            .clicked()
+    };
+    let close = button(icons::X, "Close window", "Close");
+    let resize = if maximized {
+        button(icons::COPY, "Restore window", "Restore")
+    } else {
+        button(icons::SQUARE, "Maximise window", "Maximise")
+    };
+    let minimise = button(icons::MINUS, "Minimise window", "Minimise");
+    if close {
+        ui.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    if minimise {
+        ui.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+    resize
 }
 
 /// The row of buttons along the bottom of a dialog, with the first added at the far right.

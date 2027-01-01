@@ -26,7 +26,7 @@ use bareclip_core::{
     time::{Ticks, format_timecode},
     timeline::{ClipEdge, ClipId, MediaId, STILL_LENGTH, TimeRange, Timeline},
     title::{Title, TitleStyle},
-    tracks::{OrderMove, TrackTarget, Tracks},
+    tracks::{OrderMove, SoundSpan, TrackTarget, Tracks},
 };
 use bareclip_export::{
     CHOICES_REASON, ExportChoices, ExportRate, ExportSize, FullPlan, GIF_RATES,
@@ -40,7 +40,7 @@ use bareclip_media::{
     DecodeStep, ExportPart, ExportRequest, MediaError, MediaInfo, PreviewFrame, Quality,
     SoundLabel, SoundShape, StripPicture, VideoFormat, VideoPreview, can_write_gaps, export,
     picture_spacing, plan_export, probe, read_sound_shape, read_still, read_strip_pictures,
-    scan_frames,
+    same_file, scan_frames,
 };
 use bareclip_text::FontList;
 use eframe::egui::{
@@ -481,8 +481,7 @@ impl MediaSort {
     ];
 }
 
-/// Which videos the panel lists. Videos are the only kind of media so far, so when images
-/// or audio arrive their types belong here too.
+/// Which media the panel lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MediaFilter {
     All,
@@ -515,7 +514,6 @@ impl MediaFilter {
     }
 }
 
-/// A video in the project.
 /// Why a project with nothing but sound is drawn from nothing.
 const ONLY_SOUND_REASON: &str = "This project only has sound, so the picture is its background.";
 /// Why a project whose sound outlasts its pictures can't be copied.
@@ -544,6 +542,18 @@ fn kind_that_cant_be_copied(path: &Path) -> Option<String> {
 /// The kinds of file known to take the sound a mix makes alongside a copied picture.
 const CONTAINERS_FOR_NEW_SOUND: [&str; 4] = ["mp4", "m4v", "mov", "mkv"];
 
+/// A stretch of sound as a mix takes it, from the file at `path`.
+fn mix_span(span: SoundSpan, path: &Path, bus: Bus) -> MixSpan {
+    MixSpan {
+        path: path.to_owned(),
+        start: span.start,
+        source: span.source,
+        sound: span.sound,
+        speed: span.speed,
+        bus,
+    }
+}
+
 /// Everything that can be heard, as one mix.
 fn heard_spans(media: &[MediaEntry], tracks: &Tracks) -> Vec<MixSpan> {
     let entry = |id: MediaId| media.iter().find(|entry| entry.id == id);
@@ -552,14 +562,8 @@ fn heard_spans(media: &[MediaEntry], tracks: &Tracks) -> Vec<MixSpan> {
         .sound_spans(&has_sound)
         .into_iter()
         .filter_map(|span| {
-            Some(MixSpan {
-                path: entry(span.media)?.info.path.clone(),
-                start: span.start,
-                source: span.source,
-                sound: span.sound,
-                speed: span.speed,
-                bus: Bus::All(0),
-            })
+            let path = &entry(span.media)?.info.path;
+            Some(mix_span(span, path, Bus::All(0)))
         })
         .collect()
 }
@@ -589,6 +593,7 @@ use looks::LookPictures;
 use stage::{LookTab, RightPanel};
 use titles::{CardHover, CopiedClip, DurationEdit, LeftPanel, TitleCard, TitleResize};
 
+/// A video, sound or image in the project, or a title.
 struct MediaEntry {
     id: MediaId,
     /// What a title's picture was last drawn from, for what canvas, and the scale that shows it.
@@ -625,7 +630,7 @@ impl Drop for MediaEntry {
 }
 
 /// The parts of the project that undo and redo bring back.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Snapshot {
     tracks: Tracks,
     /// The finished video's size.
@@ -967,14 +972,6 @@ struct CardMode {
     selecting: bool,
 }
 
-/// Whether two paths name one file, however each was written.
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
-}
-
 /// The other computers a project's videos and logos are on, apart from the one its own file is
 /// on, which opening it has already contacted.
 fn other_servers(file: &ProjectFile, project: &Path) -> Vec<String> {
@@ -1023,13 +1020,7 @@ impl Editor {
         Self {
             media: Vec::new(),
             next_media: 1,
-            project: Snapshot {
-                tracks: Tracks::default(),
-                canvas: Canvas::default(),
-                titles: BTreeMap::new(),
-                names: BTreeMap::new(),
-                library: Vec::new(),
-            },
+            project: Snapshot::default(),
             history: History::default(),
             preview: Preview::new(use_sound, Arc::new(move || repaint.request_repaint())),
             picture: None,
@@ -1103,7 +1094,7 @@ impl Editor {
             list_sources: screen_recording::list_real_sources,
             camera_bar: None,
             open_camera: camera_recording::open_real_camera,
-            list_cameras: camera_recording::list_real_cameras,
+            list_cameras: bareclip_capture::cameras,
             pick_folder: recording::pick_real_folder,
             relaunch: relaunch_bareclip,
             restart_asked: false,
@@ -1269,13 +1260,7 @@ impl Editor {
     fn restart_for_new_chip(&mut self, ctx: &egui::Context) {
         self.settings_open = false;
         self.settings_microphones = None;
-        self.finish_recordings(ctx);
-        self.flush_auto_save();
-        if self.has_unsaved_changes() {
-            self.leave_for = Some(LeaveFor::Restart);
-        } else {
-            self.carry_out(ctx, LeaveFor::Restart);
-        }
+        self.leave_project(ctx, LeaveFor::Restart);
     }
 
     /// Finishes and adds any recording under way, so it's in the project before leaving it.
@@ -1308,13 +1293,7 @@ impl Editor {
         self.wait_for_auto_save();
         self.preview.pause(self.project.tracks.played_videos());
         self.media.clear();
-        self.project = Snapshot {
-            tracks: Tracks::default(),
-            canvas: Canvas::default(),
-            titles: BTreeMap::new(),
-            names: BTreeMap::new(),
-            library: Vec::new(),
-        };
+        self.project = Snapshot::default();
         self.history = History::default();
         // A change still under way would go into the next project's undo.
         self.title_before = None;
@@ -1332,10 +1311,7 @@ impl Editor {
         self.notice = None;
         self.renaming = None;
         self.media_rename = None;
-        let (height_kept, keep) = (self.timeline_height, self.timeline_open);
         self.timeline_state = TimelineState::default();
-        self.timeline_height = height_kept;
-        self.timeline_open = keep;
         self.seek(Ticks(0));
         self.project_name = project::DEFAULT_NAME.to_owned();
         self.project_path = None;
@@ -1581,7 +1557,7 @@ impl Editor {
                 })
                 .collect()
         };
-        self.project.tracks = Tracks::restore_with_sound(
+        self.project.tracks = Tracks::restore(
             &fitted(&file.tracks),
             &fitted(&file.audio_tracks),
             &file.muted_rows(),
@@ -2018,10 +1994,6 @@ impl Editor {
     /// picture, as + does. A clip from the player goes after the last clip on the top row of
     /// pictures, or the first row of sound, keeping the rest of its file to drag back out.
     fn add_sent_to_end(&mut self, chosen: Vec<(MediaId, Option<TimeRange>)>) {
-        if chosen.iter().all(|(_, range)| range.is_none()) {
-            self.add_to_end(chosen.into_iter().map(|(id, _)| id).collect());
-            return;
-        }
         self.record();
         for (id, range) in chosen {
             let Some(whole) = self.full_range(id) else {
@@ -2140,13 +2112,7 @@ impl Editor {
 
     /// Adds a whole video to the end of the timeline.
     fn add_to_timeline(&mut self, id: MediaId) {
-        let Some(range) = self.full_range(id) else {
-            return;
-        };
-        self.record();
-        self.selected = Some(self.push_clip(id, range));
-        self.settle_canvas();
-        self.after_clip_added();
+        self.add_to_end(vec![id]);
     }
 
     /// Adds a clip to the end, on the kind of row it goes on.
@@ -2182,7 +2148,6 @@ impl Editor {
         self.after_clip_added();
     }
 
-    /// Ticks a video, or unticks it if it already is.
     /// Makes every video's name on screen what the project says it is.
     fn sync_media_names(&mut self) {
         for entry in &mut self.media {
@@ -2216,6 +2181,7 @@ impl Editor {
         self.sync_media_names();
     }
 
+    /// Ticks a video, or unticks it if it already is.
     fn toggle_media(&mut self, id: MediaId) {
         if self.selected_media.contains(&id) {
             self.selected_media.retain(|chosen| *chosen != id);
@@ -2264,11 +2230,7 @@ impl Editor {
         self.seek(position);
     }
 
-    /// Asks before removing a video that clips are using, since they go with it.
-    fn request_remove(&mut self, id: MediaId) {
-        self.request_remove_many(vec![id]);
-    }
-
+    /// Asks before removing videos that clips are using, since they go with them.
     fn request_remove_many(&mut self, ids: Vec<MediaId>) {
         let in_use = ids
             .iter()
@@ -2324,11 +2286,6 @@ impl Editor {
     fn after_timeline_change(&mut self) {
         self.tidy_selection();
         self.settle_canvas();
-        if let Some(selected) = self.selected
-            && self.project.tracks.clip(selected).is_none()
-        {
-            self.selected = None;
-        }
         if let Some(gap) = self.selected_gap
             && self.project.tracks.gap_at(gap).is_none()
         {
@@ -2530,16 +2487,13 @@ impl Editor {
     /// Deletes the selected clips, leaving dead space, or closes the selected dead space.
     fn delete_selected(&mut self) {
         self.tidy_selection();
-        if self.several_selected() {
+        let clips = self.selected_clips();
+        if !clips.is_empty() {
             self.record();
-            for id in self.selected_clips() {
+            for id in clips {
                 self.project.tracks.remove(id);
             }
             self.select_only(None);
-            self.after_timeline_change();
-        } else if let Some(selected) = self.selected {
-            self.record();
-            self.project.tracks.remove(selected);
             self.after_timeline_change();
         } else if let Some(gap) = self.selected_gap {
             self.remove_gap(gap);
@@ -2638,12 +2592,10 @@ impl Editor {
         } else {
             index.previous_frame_before(shown)
         };
-        let shown_time = Ticks::from_pts(shown, time_base);
         // The source's first and last frames have no neighbour, but the timeline may
         // carry on past them.
         let target = neighbour.map_or(Ticks(position.0 + gap_step.0), |pts| {
-            let gap = Ticks::from_pts(pts, time_base).0 - shown_time.0;
-            let at = location.clip.time_of(Ticks(shown_time.0 + gap));
+            let at = location.clip.time_of(Ticks::from_pts(pts, time_base));
             // Rounding must not land it just before the frame, which would show the last one.
             let nudge = i64::from(!location.clip.speed.is_normal());
             Ticks(at.0 + nudge)
@@ -3084,32 +3036,13 @@ impl Editor {
                     .tracks
                     .shows_other_speeds(canvas, &|id| self.video_size(id))
             });
-            let has_titles = self
-                .project
-                .tracks
-                .picture_tracks()
-                .iter()
-                .flat_map(Timeline::clips)
-                .any(|clip| clip.is_title());
-            let has_transitions = self
-                .project
-                .tracks
-                .picture_tracks()
-                .iter()
-                .flat_map(Timeline::clips)
-                .any(|clip| clip.transition.is_some());
-            let has_looks = self
-                .project
-                .tracks
-                .picture_tracks()
-                .iter()
-                .flat_map(Timeline::clips)
-                .any(|clip| !clip.look.is_default());
-            let reason = if has_titles {
+            let rows = self.project.tracks.picture_tracks();
+            let mut clips = rows.iter().flat_map(Timeline::clips);
+            let reason = if clips.clone().any(|clip| clip.is_title()) {
                 TITLES_REASON
-            } else if has_transitions {
+            } else if clips.clone().any(|clip| clip.transition.is_some()) {
                 TRANSITIONS_REASON
-            } else if has_looks {
+            } else if clips.any(|clip| !clip.look.is_default()) {
                 LOOKS_REASON
             } else if videos.iter().any(MediaInfo::is_still) {
                 STILLS_REASON
@@ -3179,7 +3112,7 @@ impl Editor {
         })
     }
 
-    /// How many sound tracks each picture row's clips would keep if the sound stayed apart.
+    /// The sound tracks the picture rows' clips would keep if the sound stayed apart.
     fn own_tracks_kept_apart(&self) -> Vec<SoundLabel> {
         let tracks = &self.project.tracks;
         let picture_videos: Vec<MediaInfo> = tracks
@@ -3212,14 +3145,7 @@ impl Editor {
                 if !heard.iter().any(|known| known.path == info.path) {
                     heard.push(info.clone());
                 }
-                Some(MixSpan {
-                    path: info.path.clone(),
-                    start: span.start,
-                    source: span.source,
-                    sound: span.sound,
-                    speed: span.speed,
-                    bus: Bus::ByTrack(0),
-                })
+                Some(mix_span(span, &info.path, Bus::ByTrack(0)))
             })
             .collect();
         SoundPlan {
@@ -3245,14 +3171,7 @@ impl Editor {
                     Some(row) => Bus::All(own.len() + row),
                     None => Bus::ByTrack(0),
                 };
-                Some(MixSpan {
-                    path: self.entry(span.media)?.info.path.clone(),
-                    start: span.start,
-                    source: span.source,
-                    sound: span.sound,
-                    speed: span.speed,
-                    bus,
-                })
+                Some(mix_span(span, &self.entry(span.media)?.info.path, bus))
             })
             .collect();
         let labels = if apart {
@@ -3442,7 +3361,7 @@ impl Editor {
         let sound = self.sound_plan();
         let copy_sound = self.sound_is_plain();
         let sound_only = self.sound_only;
-        let layered = matches!(self.export_route(), Route::Full(_)).then(|| LayeredRequest {
+        let layered = redrawn.then(|| LayeredRequest {
             output: output.clone(),
             stretches: self.layered_stretches(),
             sound: sound.clone(),
@@ -3827,31 +3746,8 @@ impl Editor {
                     self.project_name_controls(ui, palette);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
-                        let button = |icon, name| {
-                            IconButton::new(palette, Kind::Ghost, icon, name)
-                                .size(WINDOW_BUTTON_SIZE, 16.0)
-                        };
-                        if ui
-                            .add(button(icons::X, "Close window"))
-                            .on_hover_text("Close")
-                            .clicked()
-                        {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        let (icon, name, hint) = if maximized {
-                            (icons::COPY, "Restore window", "Restore")
-                        } else {
-                            (icons::SQUARE, "Maximise window", "Maximise")
-                        };
-                        if ui.add(button(icon, name)).on_hover_text(hint).clicked() {
+                        if components::window_buttons(ui, palette, WINDOW_BUTTON_SIZE, maximized) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                        }
-                        if ui
-                            .add(button(icons::MINUS, "Minimise window"))
-                            .on_hover_text("Minimise")
-                            .clicked()
-                        {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         ui.add_space(8.0);
                         if ui
@@ -4518,8 +4414,7 @@ impl Editor {
     /// where no picture covers the canvas, so it is out in the row with the project's size.
     fn background_picker(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         let current = self.project.canvas.background;
-        let [red, green, blue] = current;
-        let shown = Color32::from_rgb(red, green, blue);
+        let shown = components::colour32(current);
         let button = ui
             .add(IconButton::new(
                 palette,
@@ -4694,8 +4589,7 @@ impl Editor {
     }
 
     fn media_panel(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        let frame = panel_card(palette.surface, Margin::same(14))
-            .corner_radius(CornerRadius::same(PANEL_RADIUS));
+        let frame = panel_card(palette);
         if self.fit.floating_panels() {
             self.media_panel_rect = egui::Rect::NOTHING;
             if !self.media_panel_open {
@@ -4863,7 +4757,7 @@ impl Editor {
             self.add_to_timeline(id);
         }
         if let Some(id) = actions.remove {
-            self.request_remove(id);
+            self.request_remove_many(vec![id]);
         }
         if let Some(id) = actions.delete_recording {
             self.confirm_delete_recording = Some(id);
@@ -4898,14 +4792,29 @@ impl Editor {
     }
 
     /// A panel on the right: beside the card, or over it in a narrow window, where a press
-    /// anywhere else closes it.
+    /// anywhere else closes it. `close` names the button in its corner.
     pub(super) fn right_side_panel(
         &mut self,
         ui: &mut egui::Ui,
+        palette: &Palette,
         id: &'static str,
-        frame: Frame,
+        (title, close): (&str, &str),
         add: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
+        let frame = panel_card(palette);
+        let add = |this: &mut Self, ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).font(fonts::strong(15.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = IconButton::new(palette, Kind::Ghost, icons::X, close)
+                        .size(PANEL_CLOSE_SIZE, 16.0);
+                    if ui.add(close).clicked() {
+                        this.right_panel = None;
+                    }
+                });
+            });
+            add(this, ui);
+        };
         if self.fit.floating_panels() {
             let ctx = ui.ctx().clone();
             let rect = self.floating_rect(&ctx, Side::Right, looks::LOOK_PANEL_WIDTH);
@@ -5263,11 +5172,10 @@ impl Editor {
         ui.add_space(8.0);
         // A very small window shows whole seconds.
         let shown = |time| {
-            let full = format_timecode(time);
             if self.fit.tiny {
-                whole_seconds(&full).to_owned()
+                text::whole_time(time)
             } else {
-                full
+                format_timecode(time)
             }
         };
         ui.label(RichText::new(shown(self.playhead())).font(fonts::strong(15.0)));
@@ -5446,7 +5354,6 @@ impl Editor {
         }
         if events.add_text {
             self.media_panel_open = true;
-            self.left_panel = LeftPanel::Media;
             self.left_panel = LeftPanel::Text;
         }
         if let Some((style, time, target)) = events.drop_title {
@@ -5635,8 +5542,8 @@ impl Editor {
     }
 
     fn stage(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        // Around the picture is simply more of the card. Dead space stays black below,
-        // because black is what it exports as.
+        // Around the picture is simply more of the card. Dead space is drawn below in the
+        // project's background colour, as it exports.
         let frame = Frame::new()
             .fill(palette.surface)
             .inner_margin(Margin::same(STAGE_MARGIN))
@@ -5659,12 +5566,9 @@ impl Editor {
                 && !drawn_stills
             {
                 if let Some(size) = canvas {
-                    let [red, green, blue] = self.project.canvas.background;
-                    ui.painter().rect_filled(
-                        fitted(size, rect),
-                        0.0,
-                        Color32::from_rgb(red, green, blue),
-                    );
+                    let background = components::colour32(self.project.canvas.background);
+                    ui.painter()
+                        .rect_filled(fitted(size, rect), 0.0, background);
                 }
                 self.stage_controls(ui, rect, palette);
                 return;
@@ -5791,7 +5695,6 @@ impl Editor {
         self.add_art(Art::of(item), time, None, middle);
     }
 
-    /// The handles and toolbar on the picture, and what they ask for.
     /// The selected clip's sound, if its file has any.
     fn selected_sound(&self) -> Option<stage::SelectedSound> {
         let id = self.selected?;
@@ -5825,6 +5728,7 @@ impl Editor {
         self.after_timeline_change();
     }
 
+    /// The handles and toolbar on the picture, and what they ask for.
     fn stage_controls(&mut self, ui: &mut egui::Ui, area: egui::Rect, palette: &Palette) {
         let canvas = self.project.canvas.size();
         let size = vec2(canvas.0 as f32, canvas.1 as f32);
@@ -5962,7 +5866,6 @@ impl Editor {
         }
     }
 
-    /// The shape of the picture, even before any frame of it has been shown.
     fn remove_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {
         if self.confirm_remove.is_empty() {
             return;
@@ -6203,16 +6106,7 @@ impl Editor {
                             "Everything that can be heard, mixed together and saved as an M4A file with no picture.",
                         );
                         ui.add_space(18.0);
-                        components::dialog_buttons(ui, |ui| {
-                            let start = ActionButton::new(palette, Kind::Primary, "Choose file and export")
-                                .icon(icons::UPLOAD);
-                            if ui.add_enabled(has_sound, start).clicked() {
-                                begin_export = true;
-                            }
-                            if ui.add(dialog_button(palette, "Cancel")).clicked() {
-                                next_state = Some(ExportState::Closed);
-                            }
-                        });
+                        export_buttons(ui, palette, has_sound, &mut begin_export, &mut next_state);
                         return;
                     }
                     export_format_row(ui, palette, &mut self.export_choices, has_picture);
@@ -6305,16 +6199,7 @@ impl Editor {
                         }
                         ui.label(text::full_export_plan(&full_plan));
                         ui.add_space(18.0);
-                        components::dialog_buttons(ui, |ui| {
-                            let start = ActionButton::new(palette, Kind::Primary, "Choose file and export")
-                                .icon(icons::UPLOAD);
-                            if ui.add_enabled(ready, start).clicked() {
-                                begin_export = true;
-                            }
-                            if ui.add(dialog_button(palette, "Cancel")).clicked() {
-                                next_state = Some(ExportState::Closed);
-                            }
-                        });
+                        export_buttons(ui, palette, ready, &mut begin_export, &mut next_state);
                         return;
                     }
                     ui.label(RichText::new("Fast export").font(fonts::strong(13.0)));
@@ -6366,16 +6251,7 @@ impl Editor {
                         ui.colored_label(palette.text_muted, "Still reading the videos' frames.");
                     }
                     ui.add_space(18.0);
-                    components::dialog_buttons(ui, |ui| {
-                        let start = ActionButton::new(palette, Kind::Primary, "Choose file and export")
-                            .icon(icons::UPLOAD);
-                        if ui.add_enabled(ready, start).clicked() {
-                            begin_export = true;
-                        }
-                        if ui.add(dialog_button(palette, "Cancel")).clicked() {
-                            next_state = Some(ExportState::Closed);
-                        }
-                    });
+                    export_buttons(ui, palette, ready, &mut begin_export, &mut next_state);
                 }
                 ExportState::Running(task) => {
                     components::dialog_title(ui, &icons::UPLOAD, palette.accent, "Exporting");
@@ -6663,13 +6539,33 @@ fn export_choice_row(
     });
 }
 
-/// The largest place something of this size fits inside a rectangle, in the middle.
+/// The buttons that start an export or give it up.
+fn export_buttons(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    enabled: bool,
+    begin_export: &mut bool,
+    next_state: &mut Option<ExportState>,
+) {
+    components::dialog_buttons(ui, |ui| {
+        let start =
+            ActionButton::new(palette, Kind::Primary, "Choose file and export").icon(icons::UPLOAD);
+        if ui.add_enabled(enabled, start).clicked() {
+            *begin_export = true;
+        }
+        if ui.add(dialog_button(palette, "Cancel")).clicked() {
+            *next_state = Some(ExportState::Closed);
+        }
+    });
+}
+
 /// A moment that still shows something: the playhead stops at the very end of the project, where
 /// nothing is left, but its last picture stays up.
 fn last_moment_by(time: Ticks, end: Ticks) -> Ticks {
     Ticks(time.0.min(end.0 - 1).max(0))
 }
 
+/// The largest place something of this size fits inside a rectangle, in the middle.
 fn fitted(size: egui::Vec2, within: egui::Rect) -> egui::Rect {
     let scale = (within.width() / size.x).min(within.height() / size.y);
     egui::Rect::from_center_size(within.center(), size * scale)
@@ -6722,17 +6618,13 @@ fn pressed_elsewhere(ctx: &egui::Context, keep: [egui::Rect; 2]) -> bool {
             .is_none_or(|layer| layer.order == egui::Order::Background)
 }
 
-/// A time as shown, without its hundredths.
-fn whole_seconds(time: &str) -> &str {
-    time.split('.').next().unwrap_or(time)
-}
-
 /// A rounded panel. The gap on its right and below it keeps it clear of its neighbours,
 /// and the rail or panel before it keeps it clear on the left.
-fn panel_card(fill: Color32, inner: Margin) -> Frame {
+fn panel_card(palette: &Palette) -> Frame {
     Frame::new()
-        .fill(fill)
-        .inner_margin(inner)
+        .fill(palette.surface)
+        .corner_radius(CornerRadius::same(PANEL_RADIUS))
+        .inner_margin(Margin::same(14))
         .outer_margin(Margin {
             left: 0,
             right: PANEL_GAP,
@@ -6899,35 +6791,29 @@ fn skip_button(
 /// A smaller copy of a picture, averaging each square of `factor` pixels into one. It
 /// averages with colours weighted by their opacity, or edges would pick up a dark fringe from
 /// the invisible pixels next to them.
-fn shrunk_image(rgba: &[u8], [width, height]: [usize; 2], factor: usize) -> egui::ColorImage {
-    let size = [width.div_ceil(factor), height.div_ceil(factor)];
-    let mut shrunk = Vec::with_capacity(size[0] * size[1] * 4);
-    for y in 0..size[1] {
-        for x in 0..size[0] {
-            let mut sum = [0_u32; 4];
-            let mut count = 0;
-            for source_y in (y * factor)..((y + 1) * factor).min(height) {
-                for source_x in (x * factor)..((x + 1) * factor).min(width) {
-                    let pixel = &rgba[(source_y * width + source_x) * 4..][..4];
-                    let alpha = u32::from(pixel[3]);
-                    for channel in 0..3 {
-                        sum[channel] += u32::from(pixel[channel]) * alpha / 255;
-                    }
-                    sum[3] += alpha;
-                    count += 1;
-                }
-            }
-            shrunk.extend(sum.map(|total| (total / count) as u8));
-        }
-    }
-    egui::ColorImage::from_rgba_premultiplied(size, &shrunk)
+fn shrunk_image(rgba: &[u8], size: [usize; 2], factor: usize) -> egui::ColorImage {
+    averaged(rgba, size, factor, |[red, green, blue, alpha]| {
+        let weighted = |colour| colour * alpha / 255;
+        [weighted(red), weighted(green), weighted(blue), alpha]
+    })
 }
 
 /// A small copy of an image, for its card and clips. Its colours are already scaled by how
 /// see-through it is, so they can simply be averaged.
 fn shrunk_still(still: &StillPicture) -> egui::ColorImage {
-    let (width, height) = (still.width as usize, still.height as usize);
-    let factor = (width / STILL_THUMBNAIL_WIDTH).max(1);
+    let size = [still.width as usize, still.height as usize];
+    let factor = (size[0] / STILL_THUMBNAIL_WIDTH).max(1);
+    averaged(&still.rgba, size, factor, |pixel| pixel)
+}
+
+/// Averages each square of `factor` pixels into one, after `scaled` has scaled each pixel's
+/// colours by its opacity.
+fn averaged(
+    rgba: &[u8],
+    [width, height]: [usize; 2],
+    factor: usize,
+    scaled: impl Fn([u32; 4]) -> [u32; 4],
+) -> egui::ColorImage {
     let size = [width.div_ceil(factor), height.div_ceil(factor)];
     let mut shrunk = Vec::with_capacity(size[0] * size[1] * 4);
     for y in 0..size[1] {
@@ -6936,9 +6822,10 @@ fn shrunk_still(still: &StillPicture) -> egui::ColorImage {
             let mut count = 0;
             for source_y in (y * factor)..((y + 1) * factor).min(height) {
                 for source_x in (x * factor)..((x + 1) * factor).min(width) {
-                    let pixel = &still.rgba[(source_y * width + source_x) * 4..][..4];
-                    for (total, value) in sum.iter_mut().zip(pixel) {
-                        *total += u32::from(*value);
+                    let at = (source_y * width + source_x) * 4;
+                    let pixel = std::array::from_fn(|channel| u32::from(rgba[at + channel]));
+                    for (total, value) in sum.iter_mut().zip(scaled(pixel)) {
+                        *total += value;
                     }
                     count += 1;
                 }
@@ -7066,11 +6953,9 @@ fn media_card(
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 4.0, palette.stage);
                 if let Some(thumbnail) = &entry.thumbnail {
-                    let image = thumbnail.size_vec2();
-                    let scale = (rect.width() / image.x).min(rect.height() / image.y);
                     painter.image(
                         thumbnail.id(),
-                        egui::Rect::from_center_size(rect.center(), image * scale),
+                        fitted(thumbnail.size_vec2(), rect),
                         egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
@@ -7920,13 +7805,6 @@ mod tests {
                 editor.stage_rect
             );
         }
-    }
-
-    #[test]
-    fn whole_seconds_drop_the_hundredths_only() {
-        assert_eq!(whole_seconds("0:04.25"), "0:04");
-        assert_eq!(whole_seconds("1:02:03.99"), "1:02:03");
-        assert_eq!(whole_seconds("0:04"), "0:04");
     }
 
     #[test]
@@ -12640,7 +12518,7 @@ mod tests {
         let mut editor = with_videos(&ctx, &[test_clip()]);
         let id = editor.media[0].id;
 
-        editor.request_remove(id);
+        editor.request_remove_many(vec![id]);
 
         assert_eq!(editor.confirm_remove, [id]);
         assert_eq!(clip_count(&editor), 1);
@@ -12654,7 +12532,7 @@ mod tests {
         editor.import(&ctx, &[second_clip().to_path_buf()]);
         let unused = editor.media[1].id;
 
-        editor.request_remove(unused);
+        editor.request_remove_many(vec![unused]);
 
         assert!(editor.confirm_remove.is_empty());
         assert_eq!(editor.visible_media().count(), 1);
@@ -23347,7 +23225,6 @@ mod tests {
                     width,
                     height,
                     bgra: [shade, 80, 200, 255].repeat((width * height) as usize),
-                    shown_at: 0,
                 },
                 tick + 1,
             ))
@@ -24262,7 +24139,6 @@ mod tests {
                     width: mode.width,
                     height: mode.height,
                     bgra: bgra.clone(),
-                    shown_at: 0,
                 });
                 thread::sleep(Duration::from_millis(33));
             }

@@ -7,7 +7,7 @@ use ffmpeg_next::{self as ffmpeg, Packet, Rational, codec, encoder, format, medi
 
 use crate::{
     MediaError,
-    export::claim_temporary,
+    export::{claim_temporary, clear_codec_tag},
     full::{SOUND_CHANNELS, SoundLabel, SoundOutput},
 };
 
@@ -130,11 +130,7 @@ fn add_streams(
         }
         added.set_metadata(stream.metadata().to_owned());
         if clear_tag {
-            // SAFETY: the parameters belong to this stream, and `codec_tag` is a plain field the
-            // muxer reads when writing the header.
-            unsafe {
-                (*added.parameters().as_mut_ptr()).codec_tag = 0;
-            }
+            clear_codec_tag(&mut added);
         }
         placed.push(Some(added.index()));
     }

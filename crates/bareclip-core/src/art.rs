@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     canvas::Colour,
-    motion::{Pose, Stage, ease_in, ease_out},
+    motion::{Pose, Stage, ease_in, ease_out, overshoot},
     placement::WHOLE,
 };
 
@@ -120,13 +120,6 @@ impl Animate {
         (Self::BounceScale, "Bounce scale"),
         (Self::Natural, "Natural"),
     ];
-
-    pub fn name(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(animate, _)| *animate == self)
-            .map_or("None", |(_, name)| name)
-    }
 }
 
 /// One thing in the library.
@@ -595,8 +588,8 @@ const FRAMES_A_SECOND: f64 = 60.0;
 /// An overlay's pictures change half as often, like the footage overlays usually are, because
 /// each one covers the canvas and takes several milliseconds to draw.
 const OVERLAY_FRAMES_A_SECOND: f64 = 30.0;
-/// How far past its place a bouncing slide runs, as a share of the way it came.
-const BOUNCE_PAST: f32 = 0.08;
+/// Takes a bouncing slide about 8% of the way it came past its place.
+const SLIDE_BACK: f32 = 1.4;
 
 /// What a frame drawn afresh needs to know, beyond the item itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -646,18 +639,9 @@ fn bounce(t: f32, peak: f32, dip: f32) -> f32 {
     }
 }
 
-/// Runs a little past 1 and settles back, by `past` at most.
-fn run_past(t: f32, past: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    // At 1.4 this goes about 8% past.
-    let back = 1.4 * past / BOUNCE_PAST;
-    let t = t - 1.0;
-    1.0 + (back + 1.0) * t.powi(3) + back * t.powi(2)
-}
-
 impl ArtMotion {
     /// Whether it draws a new picture while it plays, rather than only moving the one it has.
-    fn redraws(&self) -> bool {
+    pub fn draws_frames(&self) -> bool {
         match self.kind {
             ArtKind::Annotation | ArtKind::Overlay => true,
             ArtKind::Shape => {
@@ -694,41 +678,20 @@ impl ArtMotion {
         self.kind != ArtKind::Overlay && self.enter_seconds() == 0.0 && self.leave_seconds() == 0.0
     }
 
-    pub fn draws_frames(&self) -> bool {
-        self.redraws()
-    }
-
     /// How far along a clip of this length it is, with coming in and going out squeezed to fit.
     pub fn stage(&self, seconds: f32, length: f32) -> Stage {
-        let length = length.max(0.001);
-        let wanted = self.enter_seconds() + self.leave_seconds();
-        let squeeze = if wanted > length * MOST_OF_A_CLIP {
-            length * MOST_OF_A_CLIP / wanted
-        } else {
-            1.0
-        };
-        let enter = self.enter_seconds() * squeeze;
-        let leave = self.leave_seconds() * squeeze;
-        Stage {
-            entering: if enter > 0.0 {
-                (seconds / enter).clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
-            leaving: if leave > 0.0 {
-                ((seconds - (length - leave)) / leave).clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-            through: (seconds / length).clamp(0.0, 1.0),
+        Stage::at(
             seconds,
             length,
-        }
+            self.enter_seconds(),
+            self.leave_seconds(),
+            MOST_OF_A_CLIP,
+        )
     }
 
     /// Whether this moment needs a picture of its own, not the resting one moved about.
     pub fn draws_frame_at(&self, stage: Stage) -> bool {
-        if !self.redraws() {
+        if !self.draws_frames() {
             return false;
         }
         self.kind == ArtKind::Overlay || stage.entering < 1.0 || stage.leaving > 0.0
@@ -813,9 +776,9 @@ impl ArtMotion {
             },
             Animate::BounceSlide => Pose {
                 offstage: if going > 0.0 {
-                    -(1.0 - run_past(1.0 - going, BOUNCE_PAST))
+                    -(1.0 - overshoot(1.0 - going, SLIDE_BACK))
                 } else {
-                    1.0 - run_past(coming, BOUNCE_PAST)
+                    1.0 - overshoot(coming, SLIDE_BACK)
                 },
                 ..rest
             },

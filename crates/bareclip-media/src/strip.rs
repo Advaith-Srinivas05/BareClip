@@ -12,7 +12,8 @@ use ffmpeg_next::{Discard, Packet, codec, frame, media::Type, software::scaling}
 
 use crate::{
     error::MediaError,
-    preview::{AudioPreview, AudioStep, PREVIEW_CHANNELS, fit_preview_size},
+    full::{SOUND_CHANNELS, packed_rows},
+    preview::{AudioPreview, AudioStep, fit_preview_size},
     probe::{discard_other_streams, to_time_base},
     turn::Orientation,
 };
@@ -121,29 +122,18 @@ pub fn read_strip_pictures(
             };
             let mut rgba_frame = frame::Video::empty();
             scaler.run(&decoded, &mut rgba_frame)?;
+            let rgba = packed_rows(&rgba_frame, 0, width as usize * 4, height as usize);
             found(StripPicture {
                 time,
                 width: shown_width,
                 height: shown_height,
-                rgba: orientation.turn(tightly_packed(&rgba_frame, width, height), width, height),
+                rgba: orientation.turn(rgba, width, height),
             });
             last_time = Some(time);
         }
         wanted = Ticks(time.0.max(wanted.0) + spacing.0);
     }
     Ok(())
-}
-
-/// A frame's pixels with the padding FFmpeg leaves at the end of each row removed.
-fn tightly_packed(frame: &frame::Video, width: u32, height: u32) -> Vec<u8> {
-    let stride = frame.stride(0);
-    let row = width as usize * 4;
-    let data = frame.data(0);
-    let mut rgba = Vec::with_capacity(row * height as usize);
-    for y in 0..height as usize {
-        rgba.extend_from_slice(&data[y * stride..y * stride + row]);
-    }
-    rgba
 }
 
 /// How loud each short stretch of a video's sound looks, from 0 to 255. This is only for
@@ -225,7 +215,7 @@ pub fn read_sound_shape(
         }
         match audio.next_step()? {
             AudioStep::Chunk(chunk) => {
-                for (position, frame) in chunk.samples.chunks(PREVIEW_CHANNELS).enumerate() {
+                for (position, frame) in chunk.samples.chunks(SOUND_CHANNELS).enumerate() {
                     let at = chunk.start_frame + position as i64;
                     let Ok(peak) = usize::try_from(at / channels_frames_per_peak) else {
                         continue;

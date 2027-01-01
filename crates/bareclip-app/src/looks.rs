@@ -16,7 +16,7 @@ use bareclip_media::DecodedPicture;
 use bareclip_render::LayerPicture;
 
 use super::*;
-use crate::{layers::CardDrawer, timeline::TransitionDrag};
+use crate::{components::style_slider, layers::CardDrawer, timeline::TransitionDrag};
 
 const CARD_COLUMNS: usize = 2;
 const CARD_GAP: f32 = 8.0;
@@ -34,10 +34,9 @@ const CARD_SHAPE: f32 = 0.625;
 const CARD_NAME_HEIGHT: f32 = 36.0;
 /// The sliders reach this far, and a longer fade can be typed in.
 const LONGEST_FADE_SLIDER_SECONDS: f64 = 2.0;
-/// How long an effect's card plays before it starts again.
+/// How long the clip an effect's card shows is taken to be, the same as a sample recording, and so
+/// how long the card plays before it starts again.
 const EFFECT_CARD_SECONDS: f64 = 5.0;
-/// How long the clip an effect's card shows is taken to be, the same as a sample recording.
-const EFFECT_CARD_LENGTH: f32 = 5.0;
 /// The right-hand rail's tools: its tab, the panel's heading, the tab's name and its symbol.
 const LOOK_TABS: [(LookTab, &str, &str, icons::Icon); 9] = [
     (LookTab::Text, "Text", "Text", icons::TYPE),
@@ -68,20 +67,34 @@ const GRID_NAMES: [&str; 9] = [
     "Bottom right",
 ];
 
-/// A transition card the pointer is resting on.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TransitionHover {
-    kind: TransitionKind,
+/// A transition's or an effect's card the pointer is resting on.
+struct KindHover<K> {
+    kind: K,
     since: f64,
     seen: bool,
 }
 
-/// An effect card the pointer is resting on.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct EffectHover {
-    kind: EffectKind,
-    since: f64,
-    seen: bool,
+impl<K: PartialEq> KindHover<K> {
+    /// Notes that the pointer is on a kind's card, and gives how long it has been there past the
+    /// wait before the card plays, asking for a frame when that is over. A card that plays needs a
+    /// new frame every time.
+    fn waited(hover: &mut Option<Self>, kind: K, ctx: &egui::Context) -> Option<f64> {
+        let now = ctx.input(|input| input.time);
+        hover.take_if(|hover| hover.kind != kind);
+        let hover = hover.get_or_insert(Self {
+            kind,
+            since: now,
+            seen: true,
+        });
+        hover.seen = true;
+        let waited = now - hover.since;
+        if waited < CARD_HOVER_SECONDS {
+            ctx.request_repaint_after(Duration::from_secs_f64(CARD_HOVER_SECONDS - waited));
+            return None;
+        }
+        ctx.request_repaint();
+        Some(waited - CARD_HOVER_SECONDS)
+    }
 }
 
 /// What was pressed on an effect's card.
@@ -101,13 +114,54 @@ fn card_name(painter: &egui::Painter, picture: egui::Rect, name: &str, colour: C
         picture.width() - 4.0,
     );
     job.wrap.max_rows = 2;
-    job.wrap.overflow_character = Some('…');
     let words = painter.layout_job(job);
     painter.galley(
         pos2(picture.left() + 2.0, picture.bottom() + 3.0),
         words,
         colour,
     );
+}
+
+/// The line around a card's picture, for the chosen one or the one under the pointer.
+fn card_outline(
+    painter: &egui::Painter,
+    palette: &Palette,
+    picture: egui::Rect,
+    chosen: bool,
+    hovered: bool,
+) {
+    let colour = if chosen {
+        palette.accent
+    } else if hovered {
+        palette.text_muted
+    } else {
+        return;
+    };
+    painter.rect_stroke(
+        picture,
+        6.0,
+        Stroke::new(2.0, colour),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// A drawn card's picture, ready to show.
+fn card_texture(ctx: &egui::Context, name: String, drawn: &StillPicture) -> TextureHandle {
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [drawn.width as usize, drawn.height as usize],
+        &drawn.rgba,
+    );
+    ctx.load_texture(name, image, TextureOptions::LINEAR)
+}
+
+/// The box over a panel's cards that narrows them down, named by its `hint`.
+fn search_box(ui: &mut egui::Ui, search: &mut String, hint: &str) {
+    let field = egui::TextEdit::singleline(search)
+        .hint_text(hint)
+        .desired_width(f32::INFINITY);
+    ui.add(field)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint));
+    ui.add_space(8.0);
 }
 
 fn press_of(card: bool, settings: bool) -> CardPress {
@@ -138,7 +192,7 @@ fn effect_card_look(kind: EffectKind, seconds: f32) -> bareclip_render::PictureL
     let mut look = bareclip_render::PictureLook::PLAIN;
     look.effects = effects.at(
         Ticks::from_seconds(f64::from(seconds)),
-        Ticks::from_seconds(f64::from(EFFECT_CARD_LENGTH)),
+        Ticks::from_seconds(EFFECT_CARD_SECONDS),
         0,
     );
     look
@@ -149,7 +203,7 @@ pub(super) struct FilterSource {
     media: MediaId,
     coming: Option<Receiver<Option<DecodedPicture>>>,
     picture: Option<DecodedPicture>,
-    /// Whether it has been asked for already and an image has no need of it.
+    /// The clip's own picture, if it is an image, which is shown instead of reading one.
     still: Option<Arc<StillPicture>>,
 }
 
@@ -162,8 +216,8 @@ pub(super) struct LookPictures {
     filters: HashMap<(MediaId, Filter), TextureHandle>,
     effects: HashMap<(MediaId, EffectKind), TextureHandle>,
     source: Option<FilterSource>,
-    hover: Option<TransitionHover>,
-    effect_hover: Option<EffectHover>,
+    hover: Option<KindHover<TransitionKind>>,
+    effect_hover: Option<KindHover<EffectKind>>,
 }
 
 impl Editor {
@@ -268,15 +322,7 @@ impl Editor {
     /// The Transitions panel. The search box filters it, and the selected transition's length and a
     /// None card sit at the top, because there is no second panel for those.
     pub(super) fn transitions_panel(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut self.transition_search)
-                .hint_text("Search transitions")
-                .desired_width(f32::INFINITY),
-        );
-        search.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search transitions")
-        });
-        ui.add_space(8.0);
+        search_box(ui, &mut self.transition_search, "Search transitions");
         let selected = self.selected_join.and_then(|id| {
             let transition = self.project.tracks.clip(id)?.transition?;
             Some((id, transition))
@@ -352,9 +398,7 @@ impl Editor {
                     ui.add_space(6.0);
                 }
             });
-        if self.look_pictures.hover.is_some_and(|hover| !hover.seen) {
-            self.look_pictures.hover = None;
-        }
+        self.look_pictures.hover.take_if(|hover| !hover.seen);
         if left_to_draw == 0 {
             ui.ctx().request_repaint();
         }
@@ -382,7 +426,7 @@ impl Editor {
         ui.horizontal(|ui| {
             let number_width = 62.0;
             let room = ui.available_width() - number_width - ui.spacing().item_spacing.x;
-            set_slider_look(ui, palette);
+            style_slider(ui, palette);
             ui.spacing_mut().slider_width = room;
             let slider = ui.add(
                 egui::Slider::new(&mut seconds, SHORTEST_TRANSITION_SECONDS..=longest)
@@ -451,36 +495,14 @@ impl Editor {
                     .and_then(|drawer| drawer.transition(kind))
             {
                 *left_to_draw -= 1;
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [drawn.width as usize, drawn.height as usize],
-                    &drawn.rgba,
-                );
-                let texture = ui.ctx().load_texture(
-                    format!("transition-{kind:?}"),
-                    image,
-                    TextureOptions::LINEAR,
-                );
+                let texture = card_texture(ui.ctx(), format!("transition-{kind:?}"), &drawn);
                 self.look_pictures.transitions.insert(kind, texture);
             }
             if let Some(texture) = self.look_pictures.transitions.get(&kind) {
                 painter.image(texture.id(), picture, full, Color32::WHITE);
             }
         }
-        let outline = if chosen {
-            Some(palette.accent)
-        } else if response.hovered() {
-            Some(palette.text_muted)
-        } else {
-            None
-        };
-        if let Some(colour) = outline {
-            painter.rect_stroke(
-                picture,
-                6.0,
-                Stroke::new(2.0, colour),
-                egui::StrokeKind::Inside,
-            );
-        }
+        card_outline(&painter, palette, picture, chosen, response.hovered());
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             response
@@ -493,27 +515,8 @@ impl Editor {
 
     /// Plays a card once the pointer has rested on it, on the GPU, and asks for the next frame.
     fn live_card(&mut self, ctx: &egui::Context, kind: TransitionKind) -> Option<egui::TextureId> {
-        let now = ctx.input(|input| input.time);
-        let hover = &mut self.look_pictures.hover;
-        match hover {
-            Some(hover) if hover.kind == kind => hover.seen = true,
-            _ => {
-                *hover = Some(TransitionHover {
-                    kind,
-                    since: now,
-                    seen: true,
-                });
-            }
-        }
-        let since = hover.map_or(now, |hover| hover.since);
-        let waited = now - since;
-        if waited < CARD_HOVER_SECONDS {
-            ctx.request_repaint_after(Duration::from_secs_f64(CARD_HOVER_SECONDS - waited));
-            return None;
-        }
-        ctx.request_repaint();
-        let looped =
-            (waited - CARD_HOVER_SECONDS) as f32 % (CARD_PLAY_SECONDS + CARD_PAUSE_SECONDS);
+        let played = KindHover::waited(&mut self.look_pictures.hover, kind, ctx)?;
+        let looped = played as f32 % (CARD_PLAY_SECONDS + CARD_PAUSE_SECONDS);
         let progress = (looped / CARD_PLAY_SECONDS).min(1.0);
         self.card_drawer()?.live_transition(kind, progress)
     }
@@ -738,23 +741,12 @@ impl Editor {
 
     /// The panel with one of the selected clip's tools on it.
     fn look_panel(&mut self, ui: &mut egui::Ui, palette: &Palette, clip: Clip, tab: LookTab) {
-        let frame = panel_card(palette.surface, Margin::same(14))
-            .corner_radius(CornerRadius::same(PANEL_RADIUS));
-        self.right_side_panel(ui, "look_panel", frame, |this, ui| {
-            ui.horizontal(|ui| {
-                let name = LOOK_TABS
-                    .iter()
-                    .find(|(listed, ..)| *listed == tab)
-                    .map_or("", |(_, name, ..)| name);
-                ui.label(RichText::new(name).font(fonts::strong(15.0)));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close = IconButton::new(palette, Kind::Ghost, icons::X, "Close look")
-                        .size(PANEL_CLOSE_SIZE, 16.0);
-                    if ui.add(close).clicked() {
-                        this.right_panel = None;
-                    }
-                });
-            });
+        let name = LOOK_TABS
+            .iter()
+            .find(|(listed, ..)| *listed == tab)
+            .map_or("", |(_, name, ..)| name);
+        let names = (name, "Close look");
+        self.right_side_panel(ui, palette, "look_panel", names, |this, ui| {
             ui.add_space(10.0);
             match tab {
                 LookTab::Text => {
@@ -836,15 +828,7 @@ impl Editor {
 
     fn filter_cards(&mut self, ui: &mut egui::Ui, palette: &Palette, clip: Clip) {
         self.source_for_filters(ui.ctx(), clip);
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut self.filter_search)
-                .hint_text("Search filters")
-                .desired_width(f32::INFINITY),
-        );
-        search.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search filters")
-        });
-        ui.add_space(8.0);
+        search_box(ui, &mut self.filter_search, "Search filters");
         let wanted = self.filter_search.trim().to_lowercase();
         let mut listed = vec![Filter::None];
         listed.extend(FILTERS);
@@ -898,15 +882,7 @@ impl Editor {
     /// settings under its row.
     fn effect_cards(&mut self, ui: &mut egui::Ui, palette: &Palette, clip: Clip) {
         self.source_for_filters(ui.ctx(), clip);
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut self.effect_search)
-                .hint_text("Search effects")
-                .desired_width(f32::INFINITY),
-        );
-        search.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search effects")
-        });
-        ui.add_space(8.0);
+        search_box(ui, &mut self.effect_search, "Search effects");
         let wanted = self.effect_search.trim().to_lowercase();
         let mut listed: Vec<Option<EffectKind>> = vec![None];
         listed.extend(EFFECTS.map(Some));
@@ -954,13 +930,7 @@ impl Editor {
                     }
                 }
             });
-        if self
-            .look_pictures
-            .effect_hover
-            .is_some_and(|hover| !hover.seen)
-        {
-            self.look_pictures.effect_hover = None;
-        }
+        self.look_pictures.effect_hover.take_if(|hover| !hover.seen);
         if left_to_draw == 0 {
             ui.ctx().request_repaint();
         }
@@ -1041,21 +1011,7 @@ impl Editor {
                 }
             }
         }
-        let outline = if on {
-            Some(palette.accent)
-        } else if response.hovered() {
-            Some(palette.text_muted)
-        } else {
-            None
-        };
-        if let Some(colour) = outline {
-            painter.rect_stroke(
-                picture,
-                6.0,
-                Stroke::new(2.0, colour),
-                egui::StrokeKind::Inside,
-            );
-        }
+        card_outline(&painter, palette, picture, on, response.hovered());
         card_name(&painter, picture, name, palette.text_muted);
         // The settings button sits in the corner of an effect that is on and has settings.
         let mut settings_clicked = false;
@@ -1103,18 +1059,8 @@ impl Editor {
             (None, None) => return,
         };
         if let Some(drawn) = drawer.look_card(picture, look) {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [drawn.width as usize, drawn.height as usize],
-                &drawn.rgba,
-            );
-            effects.insert(
-                (media, kind),
-                ctx.load_texture(
-                    format!("effect-{media:?}-{kind:?}"),
-                    image,
-                    TextureOptions::LINEAR,
-                ),
-            );
+            let texture = card_texture(ctx, format!("effect-{media:?}-{kind:?}"), &drawn);
+            effects.insert((media, kind), texture);
         }
     }
 
@@ -1125,26 +1071,8 @@ impl Editor {
         ctx: &egui::Context,
         kind: EffectKind,
     ) -> Option<egui::TextureId> {
-        let now = ctx.input(|input| input.time);
-        let hover = &mut self.look_pictures.effect_hover;
-        match hover {
-            Some(hover) if hover.kind == kind => hover.seen = true,
-            _ => {
-                *hover = Some(EffectHover {
-                    kind,
-                    since: now,
-                    seen: true,
-                });
-            }
-        }
-        let since = hover.map_or(now, |hover| hover.since);
-        let waited = now - since;
-        if waited < CARD_HOVER_SECONDS {
-            ctx.request_repaint_after(Duration::from_secs_f64(CARD_HOVER_SECONDS - waited));
-            return None;
-        }
-        ctx.request_repaint();
-        let seconds = ((waited - CARD_HOVER_SECONDS) % EFFECT_CARD_SECONDS) as f32;
+        let played = KindHover::waited(&mut self.look_pictures.effect_hover, kind, ctx)?;
+        let seconds = (played % EFFECT_CARD_SECONDS) as f32;
         let look = effect_card_look(kind, seconds);
         self.card_drawer();
         let LookPictures {
@@ -1302,21 +1230,13 @@ impl Editor {
                 Color32::WHITE,
             );
         }
-        let outline = if clip.look.filter == filter {
-            Some(palette.accent)
-        } else if response.hovered() {
-            Some(palette.text_muted)
-        } else {
-            None
-        };
-        if let Some(colour) = outline {
-            painter.rect_stroke(
-                picture,
-                6.0,
-                Stroke::new(2.0, colour),
-                egui::StrokeKind::Inside,
-            );
-        }
+        card_outline(
+            &painter,
+            palette,
+            picture,
+            clip.look.filter == filter,
+            response.hovered(),
+        );
         card_name(&painter, picture, filter.name(), palette.text_muted);
         response.clicked()
     }
@@ -1341,15 +1261,8 @@ impl Editor {
             (None, None) => return,
         };
         if let Some(drawn) = drawn {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [drawn.width as usize, drawn.height as usize],
-                &drawn.rgba,
-            );
-            let name = format!("filter-{media:?}-{filter:?}");
-            filters.insert(
-                (media, filter),
-                ctx.load_texture(name, image, TextureOptions::LINEAR),
-            );
+            let texture = card_texture(ctx, format!("filter-{media:?}-{filter:?}"), &drawn);
+            filters.insert((media, filter), texture);
         }
     }
 
@@ -1378,22 +1291,10 @@ impl Editor {
             look.temperature = value;
         });
 
-        ui.add_space(6.0);
-        ui.label(RichText::new("Transparency").font(fonts::strong(13.0)));
-        ui.add_space(4.0);
-        set_slider_look(ui, palette);
-        ui.spacing_mut().slider_width = ui.available_width();
+        ui.add_space(2.0);
         let whole = f64::from(bareclip_core::placement::WHOLE);
-        let mut see_through = 1.0 - f64::from(clip.placement.opacity) / whole;
-        let slider = ui.add(
-            egui::Slider::new(&mut see_through, 0.0..=1.0)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        slider.widget_info(|| {
-            egui::WidgetInfo::slider(slider.enabled(), see_through * 100.0, "Transparency")
-        });
-        if slider.changed() {
+        let see_through = 1.0 - f64::from(clip.placement.opacity) / whole;
+        if let Some(see_through) = share_slider(ui, palette, "Transparency", see_through) {
             self.before_change();
             let opacity = ((1.0 - see_through) * whole).round() as i32;
             self.project.tracks.set_placement(
@@ -1404,11 +1305,8 @@ impl Editor {
                 },
             );
         }
-        if slider.drag_stopped() || slider.clicked() {
-            slider.surrender_focus();
-        }
 
-        ui.add_space(12.0);
+        ui.add_space(6.0);
         let reset = ActionButton::new(palette, Kind::Secondary, "Reset")
             .icon(icons::ROTATE_CCW)
             .width(ui.available_width());
@@ -1446,22 +1344,12 @@ impl Editor {
     }
 }
 
-/// Gets a slider ready, in BareClip's colours.
-fn set_slider_look(ui: &mut egui::Ui, palette: &Palette) {
-    let visuals = &mut ui.style_mut().visuals;
-    visuals.widgets.inactive.bg_fill = palette.border_strong;
-    visuals.widgets.hovered.bg_fill = palette.border_strong;
-    visuals.widgets.active.bg_fill = palette.border_strong;
-    visuals.selection.bg_fill = palette.accent;
-}
-
 /// A named slider from nothing to all, as a share. It gives the new share when moved.
 fn share_slider(ui: &mut egui::Ui, palette: &Palette, name: &str, share: f64) -> Option<f64> {
     ui.add_space(4.0);
     ui.label(RichText::new(name).font(fonts::strong(13.0)));
     ui.add_space(4.0);
-    set_slider_look(ui, palette);
-    ui.spacing_mut().slider_width = ui.available_width();
+    style_slider(ui, palette);
     let mut shown = share;
     let slider = ui.add(
         egui::Slider::new(&mut shown, 0.0..=1.0)
@@ -1481,8 +1369,7 @@ fn adjust_slider(ui: &mut egui::Ui, palette: &Palette, name: &str, value: i32) -
     ui.add_space(4.0);
     ui.label(RichText::new(name).font(fonts::strong(13.0)));
     ui.add_space(4.0);
-    set_slider_look(ui, palette);
-    ui.spacing_mut().slider_width = ui.available_width();
+    style_slider(ui, palette);
     let mut shown = f64::from(value) / f64::from(ADJUST_RANGE);
     let slider = ui.add(egui::Slider::new(&mut shown, -1.0..=1.0).show_value(false));
     slider.widget_info(|| egui::WidgetInfo::slider(slider.enabled(), shown, name));
@@ -1518,8 +1405,7 @@ fn fade_row(
         });
     });
     ui.add_space(4.0);
-    set_slider_look(ui, palette);
-    ui.spacing_mut().slider_width = ui.available_width();
+    style_slider(ui, palette);
     let top = longest.clamp(0.01, LONGEST_FADE_SLIDER_SECONDS.max(0.01));
     let mut on_slider = seconds.min(top);
     let slider = ui.add(

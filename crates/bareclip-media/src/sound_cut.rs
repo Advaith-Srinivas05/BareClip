@@ -19,10 +19,15 @@ use bareclip_core::{
     timeline::TimeRange,
 };
 use ffmpeg_next::{
-    self as ffmpeg, Packet, Rational, codec, encoder, format, format::Sample, frame, media::Type,
+    self as ffmpeg, ChannelLayout, Packet, Rational, codec, encoder, format, format::Sample, frame,
+    media::Type,
 };
 
-use crate::{error::MediaError, export::claim_temporary, probe::to_time_base};
+use crate::{
+    error::MediaError,
+    export::{claim_temporary, clear_codec_tag, copy_stream_identity},
+    probe::to_time_base,
+};
 
 /// How a sound file was cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,13 +187,8 @@ fn add_track(
     let mut added = output.add_stream(encoder::find(codec::Id::None))?;
     added.set_parameters(parameters);
     added.set_time_base(time_base);
-    added.set_metadata(stream.metadata().to_owned());
-    // SAFETY: both streams are live, and these are plain fields the muxer reads: which track
-    // plays by default, and a tag it picks itself when it is zero.
-    unsafe {
-        (*added.as_mut_ptr()).disposition = (*stream.as_ptr()).disposition;
-        (*added.parameters().as_mut_ptr()).codec_tag = 0;
-    }
+    copy_stream_identity(&stream, &mut added);
+    clear_codec_tag(&mut added);
     let base = to_time_base(time_base);
     Ok(CopiedTrack {
         index,
@@ -332,17 +332,14 @@ fn decode_and_write_flac(
     let rate = decoder.rate();
     let channels = usize::from(decoder.channels());
     // Twenty-four bit FLAC decodes into 32-bit values, which FLAC writes back as they were.
-    let wide = matches!(
-        decoder.format(),
-        Sample::I32(_) | Sample::F32(_) | Sample::F64(_)
-    );
+    let wide = matches!(decoder.format(), Sample::I32(_));
     let bits = unsafe { (*decoder.as_ptr()).bits_per_raw_sample };
     let codec = encoder::find(codec::Id::FLAC).ok_or(ffmpeg::Error::EncoderNotFound)?;
     let mut context = codec::context::Context::new_with_codec(codec)
         .encoder()
         .audio()?;
     context.set_rate(rate as i32);
-    context.set_channel_layout(decoder_layout(channels));
+    context.set_channel_layout(ChannelLayout::default(channels as i32));
     let format = if wide {
         Sample::I32(format::sample::Type::Packed)
     } else {
@@ -386,7 +383,8 @@ fn decode_and_write_flac(
      -> Result<(), MediaError> {
         while waiting.len() >= frame_size * channels || (all && !waiting.is_empty()) {
             let count = (waiting.len() / channels).min(frame_size);
-            let mut frame = frame::Audio::new(format, count, decoder_layout(channels));
+            let mut frame =
+                frame::Audio::new(format, count, ChannelLayout::default(channels as i32));
             frame.set_rate(rate);
             let taken: Vec<i32> = waiting.drain(..count * channels).collect();
             let data = frame.data_mut(0);
@@ -456,10 +454,6 @@ fn decode_and_write_flac(
     output.write_trailer()?;
     progress(1.0);
     Ok(())
-}
-
-fn decoder_layout(channels: usize) -> ffmpeg::ChannelLayout {
-    ffmpeg::ChannelLayout::default(channels as i32)
 }
 
 fn drain(

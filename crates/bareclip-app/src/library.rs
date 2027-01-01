@@ -10,7 +10,7 @@ use bareclip_core::{placement::WHOLE, timeline::Clip};
 use bareclip_text::{MovingTitle, draw_title};
 
 use super::{
-    titles::{leave_room_for_number, style_slider, texture_of},
+    titles::{leave_room_for_number, paint_checks, texture_of},
     *,
 };
 
@@ -82,20 +82,6 @@ fn fitted_in(rect: egui::Rect, size: egui::Vec2) -> egui::Rect {
     egui::Rect::from_center_size(rect.center(), size * scale)
 }
 
-/// The see-through squares behind an item.
-fn library_checks(painter: &egui::Painter, palette: &Palette, rect: egui::Rect) {
-    painter.rect_filled(rect, LIBRARY_RADIUS, palette.raised);
-    let columns = (rect.width() / LIBRARY_CHECK).ceil() as usize;
-    let rows = (rect.height() / LIBRARY_CHECK).ceil() as usize;
-    for row in 0..rows {
-        for column in (row % 2..columns).step_by(2) {
-            let corner = rect.left_top() + vec2(column as f32, row as f32) * LIBRARY_CHECK;
-            let check = egui::Rect::from_min_size(corner, vec2(LIBRARY_CHECK, LIBRARY_CHECK));
-            painter.rect_filled(check.intersect(rect), 0.0, palette.surface);
-        }
-    }
-}
-
 /// What goes behind an item on its card: the see-through squares, or for something that would
 /// vanish into them, a plain backdrop. Overlays are mostly light, and some items mostly dark.
 fn paint_backdrop(painter: &egui::Painter, palette: &Palette, rect: egui::Rect, item: &ArtItem) {
@@ -107,7 +93,7 @@ fn paint_backdrop(painter: &egui::Painter, palette: &Palette, rect: egui::Rect, 
         // A mid grey in both themes, which a dark outline such as a phone's shows up on.
         painter.rect_filled(rect, LIBRARY_RADIUS, palette.border_strong);
     } else {
-        library_checks(painter, palette, rect);
+        paint_checks(painter, palette, rect, LIBRARY_CHECK);
     }
 }
 
@@ -288,9 +274,7 @@ impl Editor {
                     }
                 }
             });
-        if self.library_hover.as_ref().is_some_and(|hover| !hover.seen) {
-            self.library_hover = None;
-        }
+        self.library_hover.take_if(|hover| !hover.seen);
         if let Some(item) = add {
             let time = self.position();
             self.add_art(Art::of(item), time, None, None);
@@ -824,7 +808,7 @@ impl Editor {
             ui.add_space(LIBRARY_GAP);
         }
         ui.add_space(6.0);
-        style_slider(ui, palette);
+        components::style_slider(ui, palette);
         leave_room_for_number(ui);
         let mut thickness = u32::from(art.outline);
         let slider = ui.add(

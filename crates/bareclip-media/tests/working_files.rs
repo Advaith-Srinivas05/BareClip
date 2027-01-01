@@ -67,7 +67,6 @@ fn settings(format: VideoFormat) -> VideoSettings {
         width: 320,
         height: 180,
         frame_rate: (30, 1),
-        bit_rate: 1_000_000,
         sound_tracks: Vec::new(),
         quality: Quality::default(),
         format,

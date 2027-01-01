@@ -40,7 +40,7 @@ fn frame_at(preview: &mut VideoPreview, pts: i64) -> PreviewFrame {
     loop {
         match preview.next_step(Some(pts)).expect("decoding works") {
             DecodeStep::Frame(frame) => return frame,
-            DecodeStep::Skipped { .. } => {}
+            DecodeStep::Skipped => {}
             DecodeStep::End => panic!("the video ended before {pts}"),
         }
     }
@@ -54,7 +54,7 @@ fn playback_shows_every_frame_in_order() {
     loop {
         match preview.next_step(None).expect("decoding works") {
             DecodeStep::Frame(frame) => shown.push(number_of(&frame)),
-            DecodeStep::Skipped { .. } => panic!("nothing should be skipped"),
+            DecodeStep::Skipped => panic!("nothing should be skipped"),
             DecodeStep::End => break,
         }
     }

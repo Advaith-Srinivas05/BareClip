@@ -1,12 +1,9 @@
-//! The notes that show over the top of the picture: a picture saved, a trim saved, where a file
-//! picked up, and problems. They all look the same and stack down from the top, so two at once
-//! never cover each other.
+//! The notes that show over the top of the picture: a picture saved, a trim saved, and problems.
+//! They all look the same and stack down from the top, so two at once never cover each other.
 
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Stroke, UiBuilder, pos2,
-    vec2,
-};
+use eframe::egui::{self, Align, Color32, FontId, Layout, Rect, RichText, UiBuilder, pos2, vec2};
 
+use super::pill::raised_card;
 use crate::{
     components::{ActionButton, IconButton, Kind},
     icons::{self, Icon},
@@ -19,7 +16,7 @@ pub const NOTE_HEIGHT: f32 = 44.0;
 pub const NOTE_GAP: f32 = 12.0;
 /// The widest a note gets.
 const NOTE_MOST_WIDTH: f32 = 560.0;
-const NOTE_RADIUS: u8 = 10;
+const NOTE_RADIUS: f32 = 10.0;
 const NOTE_PADDING: f32 = 14.0;
 const WORDS_SIZE: f32 = 13.0;
 const SYMBOL_SIZE: f32 = 16.0;
@@ -43,7 +40,6 @@ pub struct Note<'a> {
     words: &'a str,
     hover: Option<&'a str>,
     actions: &'a [&'a str],
-    closable: bool,
 }
 
 impl<'a> Note<'a> {
@@ -54,7 +50,6 @@ impl<'a> Note<'a> {
             words,
             hover: None,
             actions: &[],
-            closable: false,
         }
     }
 
@@ -69,11 +64,6 @@ impl<'a> Note<'a> {
         self
     }
 
-    pub fn closable(mut self) -> Self {
-        self.closable = true;
-        self
-    }
-
     /// How wide everything but the words is.
     fn fixed_width(&self, ui: &egui::Ui) -> f32 {
         let actions: f32 = self
@@ -82,11 +72,7 @@ impl<'a> Note<'a> {
             // A small button is its words plus 8 points either side.
             .map(|action| measure(ui, action, 12.0, f32::INFINITY).x + 16.0 + ITEM_GAP)
             .sum();
-        let close = if self.closable {
-            CLOSE_SIZE + ITEM_GAP
-        } else {
-            0.0
-        };
+        let close = CLOSE_SIZE + ITEM_GAP;
         NOTE_PADDING * 2.0 + SYMBOL_SIZE + ITEM_GAP * 2.0 + actions + close
     }
 
@@ -112,7 +98,7 @@ impl<'a> Note<'a> {
             vec2(width, height),
         );
         *top = rect.bottom() + NOTE_GAP;
-        card(ui, palette, rect);
+        raised_card(ui.painter(), palette, rect, NOTE_RADIUS);
         let mut pressed = NotePress::Nothing;
         ui.scope_builder(
             UiBuilder::new()
@@ -126,13 +112,12 @@ impl<'a> Note<'a> {
                 // The buttons go in from the right first, so the words take what is left.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = ITEM_GAP;
-                    if self.closable
-                        && ui
-                            .add(
-                                IconButton::new(palette, Kind::Ghost, icons::X, "Close note")
-                                    .size(CLOSE_SIZE, 14.0),
-                            )
-                            .clicked()
+                    if ui
+                        .add(
+                            IconButton::new(palette, Kind::Ghost, icons::X, "Close note")
+                                .size(CLOSE_SIZE, 14.0),
+                        )
+                        .clicked()
                     {
                         pressed = NotePress::Close;
                     }
@@ -175,18 +160,4 @@ fn measure(ui: &egui::Ui, text: &str, size: f32, wrap: f32) -> egui::Vec2 {
             wrap,
         )
         .size()
-}
-
-/// The raised card under a note, lifted off the picture by a soft shadow and an outline.
-fn card(ui: &egui::Ui, palette: &Palette, rect: Rect) {
-    let radius = CornerRadius::same(NOTE_RADIUS);
-    let shadow = ui.visuals().popup_shadow;
-    ui.painter().add(shadow.as_shape(rect, radius));
-    ui.painter().rect_filled(rect, radius, palette.raised);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, palette.border),
-        egui::StrokeKind::Inside,
-    );
 }

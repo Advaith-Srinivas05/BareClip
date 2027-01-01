@@ -85,7 +85,7 @@ impl TitleFrames {
             } else {
                 motion.pose(stage)
             };
-            if motion.draws_frames() && motion.draws_frame_at(stage) {
+            if motion.draws_frame_at(stage) {
                 let key = motion.frame_key(stage);
                 let logo = self.logo(title);
                 let stale = self

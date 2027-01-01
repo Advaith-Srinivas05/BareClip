@@ -57,6 +57,8 @@ use windows_sys::Win32::{
     },
 };
 
+use crate::file_ops::wide;
+
 /// The start of every pipe name the app listens on. Tests use their own, so they never
 /// reach a BareClip that is already open.
 pub const PIPE_PREFIX: &str = "BareClip";
@@ -105,13 +107,6 @@ pub struct Launch {
     pub paths: Vec<PathBuf>,
     /// Opens its own window, never handing the files over.
     pub new_window: bool,
-}
-
-impl Launch {
-    /// Started from "Edit with BareClip", so the files go on the timeline.
-    pub fn edit(&self) -> bool {
-        self.kind == LaunchKind::Edit
-    }
 }
 
 /// Reads the command line. The first flag decides how the app opens, and any later flag is
@@ -171,23 +166,13 @@ fn finish_in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// Looks for a window to take the files until one does or the shared name is claimed.
 fn offer(prefix: &str, message: &[u8]) -> HandOver {
     let started = Instant::now();
-    let starting = starting_pipe(prefix);
-    let own = std::process::id();
     // Another launch can take the shared name between looking for it and claiming it, and
     // then this one only has to look again.
     for _ in 0..50 {
-        let windows: Vec<(HWND, u32)> = windows_top_down()
-            .into_iter()
-            .filter(|(_, process)| *process != own)
-            .collect();
-        if let Some(window) = deliver_to_windows(prefix, &windows, message) {
-            bring_forward(window);
+        if send_to_open(prefix, message) {
             return HandOver::Delivered;
         }
-        if send(&starting, message) {
-            return HandOver::Delivered;
-        }
-        if let Some(pipe) = create_pipe(&starting, true) {
+        if let Some(pipe) = create_pipe(&starting_pipe(prefix), true) {
             return HandOver::Claimed(pipe);
         }
         if started.elapsed() > LONGEST_HAND_OVER {
@@ -196,6 +181,21 @@ fn offer(prefix: &str, message: &[u8]) -> HandOver {
         thread::sleep(Duration::from_millis(20));
     }
     HandOver::Alone
+}
+
+/// Gives the files to the window used last, bringing it to the front, or to one just starting.
+/// Says whether one took them.
+fn send_to_open(prefix: &str, message: &[u8]) -> bool {
+    let own = std::process::id();
+    let windows: Vec<(HWND, u32)> = windows_top_down()
+        .into_iter()
+        .filter(|(_, process)| *process != own)
+        .collect();
+    if let Some(window) = deliver_to_windows(prefix, &windows, message) {
+        bring_forward(window);
+        return true;
+    }
+    send(&starting_pipe(prefix), message)
 }
 
 /// Tries each window in turn and says which took the files. A window that isn't BareClip
@@ -310,7 +310,7 @@ impl Inbox {
         thread::spawn(move || {
             while let Some(pipe) = waiting.take() {
                 // A sender that already wrote and left still left its files to read.
-                let connected = unsafe { ConnectNamedPipe(pipe_handle(&pipe), ptr::null_mut()) }
+                let connected = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) }
                     != 0
                     || matches!(
                         unsafe { GetLastError() },
@@ -347,10 +347,6 @@ impl Inbox {
             }
         });
     }
-}
-
-fn pipe_handle(pipe: &OwnedHandle) -> HANDLE {
-    pipe.as_raw_handle()
 }
 
 /// Opens a copy of a pipe to read from. `first` fails if the name is already taken, which is
@@ -492,9 +488,6 @@ fn windows_top_down() -> Vec<(HWND, u32)> {
 /// Brings the window that took the files to the front. Explorer started this launch, which
 /// is what lets it do that.
 fn bring_forward(window: HWND) {
-    if window.is_null() {
-        return;
-    }
     unsafe {
         if IsIconic(window) != 0 {
             ShowWindow(window, SW_RESTORE);
@@ -599,23 +592,7 @@ fn decode_first_form(units: &[u16]) -> Vec<PathBuf> {
 pub fn send_clip_to_editor(prefix: &str, clip: &Handed) -> bool {
     let message = encode_clips(std::slice::from_ref(clip));
     let prefix = prefix.to_owned();
-    finish_in_time(move || {
-        let own = std::process::id();
-        let windows: Vec<(HWND, u32)> = windows_top_down()
-            .into_iter()
-            .filter(|(_, process)| *process != own)
-            .collect();
-        if let Some(window) = deliver_to_windows(&prefix, &windows, &message) {
-            bring_forward(window);
-            return true;
-        }
-        send(&starting_pipe(&prefix), &message)
-    })
-    .unwrap_or(false)
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
+    finish_in_time(move || send_to_open(&prefix, &message)).unwrap_or(false)
 }
 
 /// An editor just starting, under a name for tests, which takes what is sent to it.
@@ -673,11 +650,9 @@ mod tests {
                 new_window: false,
             }
         );
-        assert!(launch.edit());
 
         let launch = read_launch([r"C:\project.bareclip"].map(OsString::from));
         assert_eq!(launch.kind, LaunchKind::Editor);
-        assert!(!launch.edit());
         assert_eq!(launch.paths, [PathBuf::from(r"C:\project.bareclip")]);
     }
 
@@ -692,7 +667,6 @@ mod tests {
                 new_window: false,
             }
         );
-        assert!(!launch.edit());
 
         let launch = read_launch([r"C:\a.mp4", "--play"].map(OsString::from));
         assert_eq!(launch.kind, LaunchKind::Play, "the flag can come after");
@@ -708,7 +682,6 @@ mod tests {
         let launch = read_launch(["--refresh-file-types"].map(OsString::from));
         assert_eq!(launch.kind, LaunchKind::RefreshFileTypes);
         assert!(launch.paths.is_empty());
-        assert!(!launch.edit());
     }
     #[test]
     fn a_new_window_is_asked_for_beside_play_and_never_taken_for_a_file() {

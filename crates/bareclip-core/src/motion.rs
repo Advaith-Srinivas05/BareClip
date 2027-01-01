@@ -18,17 +18,10 @@ pub enum WholeMove {
     Fade,
     /// Fades while moving a little up into place.
     FadeRise,
-    Rise,
     Fall,
-    FromLeft,
-    FromRight,
     /// In from a long way off to one side, for a panel across the whole canvas.
     SweepLeft,
     SweepRight,
-    /// Grows to past its size and settles.
-    Pop,
-    /// Comes down from larger.
-    Slam,
     /// Grows from a little smaller while fading in.
     Grow,
     /// Grows from almost nothing.
@@ -39,12 +32,9 @@ pub enum WholeMove {
     WipeAcross,
     /// Taken away from the left edge across, on the way out.
     WipeAway,
-    WipeUp,
     /// Rises out from behind a line at its own bottom edge, and on the way out goes up behind one
     /// at its top.
     Peek,
-    /// Drops in and rocks to rest.
-    Swing,
     /// Hops up from below, past where it rests, and wobbles down into place.
     Hop,
 }
@@ -59,10 +49,6 @@ pub enum LetterMove {
     Reveal,
     Rise,
     Pop,
-    /// Drop from above and bounce.
-    Bounce,
-    /// Pop in, then keep rippling for as long as the title shows.
-    Wave,
     /// Start a little spread apart, and draw together.
     Settle,
     /// Fade in one after another.
@@ -94,8 +80,6 @@ pub enum BoxMove {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
     None,
-    /// Comes on in stutters, like a tube warming up.
-    Flicker,
     /// Slices jump sideways and the colours split, on the way in and out and now and then between.
     Glitch,
     /// Dissolves in and out as drifting smoke.
@@ -119,8 +103,6 @@ pub enum Finish {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Running {
     None,
-    /// Grows very slowly.
-    SlowZoom,
     /// Travels up from below the canvas to past its top.
     Credits,
     /// Tilts more and more, drifting sideways.
@@ -374,6 +356,37 @@ pub struct Stage {
     pub length: f32,
 }
 
+impl Stage {
+    /// How far along a clip of this length is, with coming in and going out squeezed to take no
+    /// more than `most` of it.
+    pub(crate) fn at(seconds: f32, length: f32, enter: f32, leave: f32, most: f32) -> Self {
+        let length = length.max(0.001);
+        let wanted = enter + leave;
+        let squeeze = if wanted > length * most {
+            length * most / wanted
+        } else {
+            1.0
+        };
+        let enter = enter * squeeze;
+        let leave = leave * squeeze;
+        Self {
+            entering: if enter > 0.0 {
+                (seconds / enter).clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            leaving: if leave > 0.0 {
+                ((seconds - (length - leave)) / leave).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            through: (seconds / length).clamp(0.0, 1.0),
+            seconds,
+            length,
+        }
+    }
+}
+
 /// How one letter differs from where it rests.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LetterPose {
@@ -393,13 +406,15 @@ impl LetterPose {
     };
 }
 
+/// Coming in and going out together never take more than this share of a clip.
+const MOST_OF_A_CLIP: f32 = 0.9;
 /// How long typing takes for each letter, and deleting.
 const TYPING_SECONDS: f32 = 0.055;
 const DELETING_SECONDS: f32 = 0.04;
 /// How long the cursor stays on, and then off, once the words are typed.
 const BLINK_SECONDS: f32 = 0.5;
 
-pub(crate) fn ease_out(t: f32) -> f32 {
+pub fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
 }
@@ -408,30 +423,13 @@ pub(crate) fn ease_in(t: f32) -> f32 {
     t.clamp(0.0, 1.0).powi(3)
 }
 
-/// Runs a little past the end and settles back.
-fn overshoot(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0) - 1.0;
-    let back = 1.70158;
-    1.0 + (back + 1.0) * t.powi(3) + back * t.powi(2)
-}
+/// How far letters that pop in run past their size.
+const POP_BACK: f32 = 1.70158;
 
-/// Lands, and bounces twice, smaller each time.
-fn bounce(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let rate = 7.5625;
-    let span = 2.75;
-    if t < 1.0 / span {
-        rate * t * t
-    } else if t < 2.0 / span {
-        let t = t - 1.5 / span;
-        rate * t * t + 0.75
-    } else if t < 2.5 / span {
-        let t = t - 2.25 / span;
-        rate * t * t + 0.9375
-    } else {
-        let t = t - 2.625 / span;
-        rate * t * t + 0.984_375
-    }
+/// Runs a little past the end and settles back, further past the bigger `back` is.
+pub(crate) fn overshoot(t: f32, back: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + (back + 1.0) * t.powi(3) + back * t.powi(2)
 }
 
 /// How far along one of a row is, when each starts a little after the one before.
@@ -457,23 +455,8 @@ fn whole_pose(motion: WholeMove, t: f32, eased: f32, going: bool) -> Pose {
             opacity: shown,
             ..rest
         },
-        WholeMove::Rise => Pose {
-            down: away * 0.07,
-            opacity: (t * 2.0).clamp(0.0, 1.0),
-            ..rest
-        },
         WholeMove::Fall => Pose {
             down: -away * 0.07,
-            opacity: (t * 2.0).clamp(0.0, 1.0),
-            ..rest
-        },
-        WholeMove::FromLeft => Pose {
-            across: -away * 0.14,
-            opacity: (t * 2.0).clamp(0.0, 1.0),
-            ..rest
-        },
-        WholeMove::FromRight => Pose {
-            across: away * 0.14,
             opacity: (t * 2.0).clamp(0.0, 1.0),
             ..rest
         },
@@ -483,16 +466,6 @@ fn whole_pose(motion: WholeMove, t: f32, eased: f32, going: bool) -> Pose {
         },
         WholeMove::SweepRight => Pose {
             across: away * 2.0,
-            ..rest
-        },
-        WholeMove::Pop => Pose {
-            grow: 0.2 + overshoot(t) * 0.8,
-            opacity: (t * 3.0).clamp(0.0, 1.0),
-            ..rest
-        },
-        WholeMove::Slam => Pose {
-            grow: 1.0 + away * 0.9,
-            opacity: (t * 3.0).clamp(0.0, 1.0),
             ..rest
         },
         WholeMove::Grow => Pose {
@@ -518,19 +491,9 @@ fn whole_pose(motion: WholeMove, t: f32, eased: f32, going: bool) -> Pose {
             cut: [away, 0.0, 0.0, 0.0],
             ..rest
         },
-        WholeMove::WipeUp => Pose {
-            cut: [0.0, away, 0.0, 0.0],
-            ..rest
-        },
         WholeMove::Peek => Pose {
             lift: if going { -away } else { away },
             opacity: (t * 3.0).clamp(0.0, 1.0),
-            ..rest
-        },
-        WholeMove::Swing => Pose {
-            down: -(1.0 - bounce(t)) * 0.2,
-            turn: (1.0 - shown) * (t * 14.0).sin() * 14.0,
-            opacity: (t * 4.0).clamp(0.0, 1.0),
             ..rest
         },
         WholeMove::Hop => {
@@ -613,36 +576,19 @@ impl TitleMotion {
     pub fn draws_frames(&self) -> bool {
         self.letters != LetterMove::None
             || self.boxes != BoxMove::None
-            || !matches!(self.finish, Finish::None | Finish::Flicker)
+            || self.finish != Finish::None
             || matches!(self.running, Running::Countdown | Running::WordByWord)
     }
 
     /// How far along a clip of this length is, with coming in and going out squeezed to fit.
     pub fn stage(&self, seconds: f32, length: f32) -> Stage {
-        let length = length.max(0.001);
-        let wanted = self.enter_seconds + self.leave_seconds;
-        let squeeze = if wanted > length * 0.9 {
-            length * 0.9 / wanted
-        } else {
-            1.0
-        };
-        let enter = self.enter_seconds * squeeze;
-        let leave = self.leave_seconds * squeeze;
-        Stage {
-            entering: if enter > 0.0 {
-                (seconds / enter).clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
-            leaving: if leave > 0.0 {
-                ((seconds - (length - leave)) / leave).clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-            through: (seconds / length).clamp(0.0, 1.0),
+        Stage::at(
             seconds,
             length,
-        }
+            self.enter_seconds,
+            self.leave_seconds,
+            MOST_OF_A_CLIP,
+        )
     }
 
     /// How far in the letters and boxes are: coming in, and if they go back out, going out.
@@ -660,10 +606,6 @@ impl TitleMotion {
         let left = 1.0 - stage.leaving;
         let going = whole_pose(self.leave, left, 1.0 - ease_in(stage.leaving), true);
         let running = match self.running {
-            Running::SlowZoom => Pose {
-                grow: 1.0 + stage.through * 0.12,
-                ..Pose::REST
-            },
             Running::Credits => Pose {
                 through_canvas: 0.5 - stage.through,
                 ..Pose::REST
@@ -675,18 +617,7 @@ impl TitleMotion {
             },
             _ => Pose::REST,
         };
-        let flicker = if self.finish == Finish::Flicker && stage.entering < 1.0 {
-            // Fixed points, so it stutters the same way every time.
-            let step = (stage.entering * 9.0) as usize;
-            let on = [0.0, 0.8, 0.1, 0.0, 1.0, 0.3, 1.0, 0.6, 1.0, 1.0];
-            Pose {
-                opacity: on[step.min(9)],
-                ..Pose::REST
-            }
-        } else {
-            Pose::REST
-        };
-        coming.and(going).and(running).and(flicker)
+        coming.and(going).and(running)
     }
 
     /// Whether a glitch is showing just now: on the way in and out, and in short bursts between.
@@ -704,7 +635,6 @@ impl TitleMotion {
         match self {
             motion if matches!(motion.running, Running::Countdown | Running::WordByWord) => true,
             motion if motion.letters == LetterMove::Typewriter => true,
-            motion if motion.letters == LetterMove::Wave => true,
             motion if matches!(motion.finish, Finish::Karaoke | Finish::ColourCycle) => true,
             motion if motion.finish == Finish::Glitch => Self::glitching(stage),
             motion if motion.finish == Finish::Smoke => stage.entering < 1.0 || stage.leaving > 0.0,
@@ -812,25 +742,7 @@ impl TitleMotion {
             LetterMove::Pop => {
                 let t = in_turn(index, count, amount, 2.5);
                 LetterPose {
-                    grow: overshoot(t).max(0.0),
-                    opacity: (t * 3.0).clamp(0.0, 1.0),
-                    ..rest
-                }
-            }
-            LetterMove::Bounce => {
-                let t = in_turn(index, count, amount, 7.0);
-                LetterPose {
-                    down: -(1.0 - bounce(t)) * 1.4,
-                    opacity: (t * 5.0).clamp(0.0, 1.0),
-                    ..rest
-                }
-            }
-            LetterMove::Wave => {
-                let t = in_turn(index, count, amount, 5.0);
-                let ripple = (stage.seconds * 5.0 - index as f32 * 0.7).sin() * 0.13;
-                LetterPose {
-                    down: ripple,
-                    grow: overshoot(t).max(0.0),
+                    grow: overshoot(t, POP_BACK).max(0.0),
                     opacity: (t * 3.0).clamp(0.0, 1.0),
                     ..rest
                 }
@@ -1067,12 +979,7 @@ mod tests {
     fn nothing_jumps_between_one_frame_and_the_next_except_where_it_is_meant_to() {
         for style in every_style() {
             let motion = style.motion();
-            if matches!(motion.finish, Finish::Flicker)
-                || matches!(
-                    motion.enter,
-                    WholeMove::WipeUp | WholeMove::SweepLeft | WholeMove::SweepRight
-                )
-            {
+            if matches!(motion.enter, WholeMove::SweepLeft | WholeMove::SweepRight) {
                 continue;
             }
             let mut last = motion.pose(motion.stage(0.0, LENGTH));

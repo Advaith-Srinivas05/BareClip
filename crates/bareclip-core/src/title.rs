@@ -162,8 +162,6 @@ pub enum TitleShape {
     EachLineInBox,
     /// The background colour behind the first line, and the accent colour behind the second.
     BothInBoxes,
-    /// A circle of the accent colour behind the words, with a wider one around it.
-    Disc,
     /// A band of the accent colour across the canvas's whole width.
     Band,
     /// A band of the background colour along the canvas's top and bottom, with words in each.
@@ -1033,13 +1031,8 @@ impl TitleSpot {
 
     /// Which position a picture is in, if it is in one.
     pub fn of(placement: Placement, picture: (u32, u32), canvas: (u32, u32)) -> Option<Self> {
-        Self::ALL.into_iter().map(|(spot, _)| spot).find(|spot| {
-            let there = spot.placed(placement, picture, canvas);
-            let close = |a: i32, b: i32| {
-                (f64::from(a) - f64::from(b)).abs() / f64::from(WHOLE) <= CLOSE_TO_SPOT
-            };
-            close(placement.center_x, there.center_x) && close(placement.center_y, there.center_y)
-        })
+        let along = |way| Self::lined_up_at(placement, picture, canvas, way);
+        Some(Self::at(along(Way::Across)?, along(Way::Down)?))
     }
 }
 

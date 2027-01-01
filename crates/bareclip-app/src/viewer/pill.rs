@@ -64,12 +64,13 @@ pub fn pill_rect(room: Rect) -> Rect {
     )
 }
 
-/// A raised card with a soft shadow and an outline, under a pill or the trimmer's bubble.
-pub fn raised_card(ui: &egui::Ui, palette: &Palette, rect: Rect, radius: f32) {
-    let shadow = ui.ctx().global_style().visuals.popup_shadow;
-    ui.painter().add(shadow.as_shape(rect, radius));
-    ui.painter().rect_filled(rect, radius, palette.raised);
-    ui.painter().rect_stroke(
+/// A raised card with a soft shadow and an outline, under a pill, a note or a bubble, which lifts
+/// it off the picture.
+pub fn raised_card(painter: &egui::Painter, palette: &Palette, rect: Rect, radius: f32) {
+    let shadow = painter.ctx().global_style().visuals.popup_shadow;
+    painter.add(shadow.as_shape(rect, radius));
+    painter.rect_filled(rect, radius, palette.raised);
+    painter.rect_stroke(
         rect,
         radius,
         Stroke::new(1.0, palette.border),
@@ -149,7 +150,7 @@ impl Viewer {
             egui::Id::unique("viewer_pill"),
             Sense::click_and_drag(),
         );
-        raised_card(ui, palette, rect, PILL_RADIUS);
+        raised_card(ui.painter(), palette, rect, PILL_RADIUS);
         let has_file = self.file.is_some();
         let picture = self.video_size().is_some();
         let (position, duration) = (self.position(), self.duration());

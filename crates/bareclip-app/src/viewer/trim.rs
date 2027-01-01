@@ -103,7 +103,6 @@ pub struct Trimmer {
     /// The kept stretch, in the file's own time.
     pub start: Ticks,
     pub end: Ticks,
-    held: Option<Handle>,
     saving: Option<Saving>,
     /// The file last saved, and what the save did.
     pub saved: Option<(PathBuf, Vec<String>)>,
@@ -127,7 +126,7 @@ pub fn keeps_its_kind(path: &Path, sound: bool) -> bool {
     COPIED_CONTAINERS.contains(&extension.as_str())
 }
 
-/// Where Save as copy puts a trim: beside the original, as `<name> (trimmed).<ext>`, then
+/// The name Save as… suggests for a trim: beside the original, as `<name> (trimmed).<ext>`, then
 /// `(trimmed 2)` and so on, as an MP4 if the kind can't be kept, or an MKA for sound.
 pub fn copy_name(path: &Path, sound: bool) -> PathBuf {
     let stem = path
@@ -210,7 +209,7 @@ impl Viewer {
     }
 
     /// Opens the trimmer, keeping the whole file.
-    pub fn open_trimmer(&mut self, _ctx: &egui::Context) {
+    pub fn open_trimmer(&mut self) {
         let Some(file) = &self.file else {
             return;
         };
@@ -218,7 +217,6 @@ impl Viewer {
         self.trim = Some(Trimmer {
             start: Ticks(0),
             end: file.info.duration,
-            held: None,
             saving: None,
             saved: None,
             problem: None,
@@ -459,7 +457,7 @@ impl Viewer {
     }
 
     /// Takes in what a save has sent.
-    pub(super) fn poll_trimmer(&mut self, _ctx: &egui::Context) {
+    pub(super) fn poll_trimmer(&mut self) {
         let Some(trimmer) = &mut self.trim else {
             return;
         };
@@ -678,7 +676,7 @@ impl Viewer {
             );
         }
 
-        raised_card(ui, palette, pill, PILL_RADIUS);
+        raised_card(ui.painter(), palette, pill, PILL_RADIUS);
         let content = pill.shrink2(vec2(TRIM_PILL_PADDING, 0.0));
         let times = [self.clock(range.start), self.clock(range.end)];
         let mut line = Rect::NOTHING;
@@ -848,7 +846,7 @@ impl Viewer {
     }
 
     /// The line along the whole file: the kept stretch in the accent between its two handles,
-    /// and the playhead as a pin standing over it. A click or drag on the line moves the
+    /// and the playhead as a dot on it. A click or drag on the line moves the
     /// playhead; the handles drag, landing on frames.
     fn trim_line(&mut self, ui: &mut egui::Ui, palette: &Palette, rect: Rect) {
         let Some(trimmer) = &self.trim else {
@@ -937,9 +935,6 @@ impl Viewer {
             }
             if response.drag_started() {
                 self.pause();
-                if let Some(trimmer) = &mut self.trim {
-                    trimmer.held = Some(handle);
-                }
             }
             if response.dragged()
                 && let Some(pointer) = response.interact_pointer_pos()
@@ -958,11 +953,6 @@ impl Viewer {
                         self.seek(self.last_kept_frame(end));
                     }
                 }
-            }
-            if response.drag_stopped()
-                && let Some(trimmer) = &mut self.trim
-            {
-                trimmer.held = None;
             }
         }
     }
@@ -992,7 +982,6 @@ impl Viewer {
             match Note::new(&icons::CIRCLE_CHECK, palette.success, &words)
                 .hover(&summary)
                 .actions(&["Play it", "Show in folder"])
-                .closable()
                 .show(ui, palette, area, top)
             {
                 NotePress::Action(0) => {
@@ -1011,7 +1000,6 @@ impl Viewer {
         }
         if let Some(problem) = problem
             && Note::new(&icons::CIRCLE_ALERT, palette.danger, &problem)
-                .closable()
                 .show(ui, palette, area, top)
                 == NotePress::Close
             && let Some(trimmer) = &mut self.trim

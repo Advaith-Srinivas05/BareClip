@@ -329,7 +329,7 @@ mod tests {
         let original = stacked();
         let file = ProjectFile::capture("x", Vec::new(), &original);
 
-        let restored = Tracks::restore(&file.tracks, |id| Some(MediaId(id)));
+        let restored = Tracks::restore(&file.tracks, &[], &[], |id| Some(MediaId(id)));
 
         assert_eq!(
             ProjectFile::capture("x", Vec::new(), &restored).tracks,
@@ -347,7 +347,9 @@ mod tests {
     fn restoring_leaves_out_clips_of_videos_that_are_gone_and_their_empty_tracks() {
         let file = file();
 
-        let restored = Tracks::restore(&file.tracks, |id| (id == VIDEO.0).then_some(MediaId(id)));
+        let restored = Tracks::restore(&file.tracks, &[], &[], |id| {
+            (id == VIDEO.0).then_some(MediaId(id))
+        });
 
         assert_eq!(restored.tracks().len(), 1);
         assert_eq!(restored.clips_using(VIDEO), 2);
@@ -370,7 +372,7 @@ mod tests {
         // Out of order, overlapping, empty and starting before zero.
         let tracks = vec![vec![clip(50, 100), clip(0, 100), clip(5, 0), clip(-20, 10)]];
 
-        let restored = Tracks::restore(&tracks, |id| Some(MediaId(id)));
+        let restored = Tracks::restore(&tracks, &[], &[], |id| Some(MediaId(id)));
 
         let clips = restored.tracks()[0].clips();
         assert_eq!(clips.len(), 3);
@@ -416,7 +418,7 @@ mod tests {
         }"#;
 
         let file = ProjectFile::from_text(text).expect("it can be read");
-        let tracks = Tracks::restore(&file.tracks, |id| Some(MediaId(id)));
+        let tracks = Tracks::restore(&file.tracks, &[], &[], |id| Some(MediaId(id)));
 
         assert!(tracks.tracks()[0].clips()[0].placement.is_default());
     }
@@ -437,7 +439,7 @@ mod tests {
 
         let back = ProjectFile::from_text(&file.to_text().expect("it can be written"))
             .expect("it can be read");
-        let restored = Tracks::restore(&back.tracks, |id| Some(MediaId(id)));
+        let restored = Tracks::restore(&back.tracks, &[], &[], |id| Some(MediaId(id)));
 
         assert_eq!(restored.tracks()[0].clips()[0].placement, placement);
     }
@@ -463,12 +465,10 @@ mod tests {
 
         let back = ProjectFile::from_text(&file.to_text().expect("it can be written"))
             .expect("it can be read");
-        let restored = Tracks::restore_with_sound(
-            &back.tracks,
-            &back.audio_tracks,
-            &back.muted_rows(),
-            |id| Some(MediaId(id)),
-        );
+        let restored =
+            Tracks::restore(&back.tracks, &back.audio_tracks, &back.muted_rows(), |id| {
+                Some(MediaId(id))
+            });
 
         assert_eq!(restored.picture_rows(), 1);
         assert_eq!(restored.audio_tracks().len(), 1);
@@ -485,12 +485,9 @@ mod tests {
             "tracks":[[{"media":1,"start":0,"source_start":0,"source_end":100}]]}"#;
 
         let file = ProjectFile::from_text(text).expect("it can be read");
-        let tracks = Tracks::restore_with_sound(
-            &file.tracks,
-            &file.audio_tracks,
-            &file.muted_rows(),
-            |id| Some(MediaId(id)),
-        );
+        let tracks = Tracks::restore(&file.tracks, &file.audio_tracks, &file.muted_rows(), |id| {
+            Some(MediaId(id))
+        });
 
         assert!(tracks.audio_tracks().is_empty());
         assert!(tracks.tracks()[0].clips()[0].sound.is_default());
@@ -506,12 +503,9 @@ mod tests {
             "row_sound":[{"muted":true,"solo":false},{"muted":false,"solo":true}]}"#;
 
         let file = ProjectFile::from_text(text).expect("it can be read");
-        let tracks = Tracks::restore_with_sound(
-            &file.tracks,
-            &file.audio_tracks,
-            &file.muted_rows(),
-            |id| Some(MediaId(id)),
-        );
+        let tracks = Tracks::restore(&file.tracks, &file.audio_tracks, &file.muted_rows(), |id| {
+            Some(MediaId(id))
+        });
 
         assert!(tracks.tracks()[0].clips()[0].sound.muted);
         assert!(!tracks.tracks()[1].clips()[0].sound.muted);
@@ -559,7 +553,7 @@ mod tests {
             transition: None,
         };
 
-        let tracks = Tracks::restore(&[vec![clip]], |id| Some(MediaId(id)));
+        let tracks = Tracks::restore(&[vec![clip]], &[], &[], |id| Some(MediaId(id)));
 
         let placement = tracks.tracks()[0].clips()[0].placement;
         assert!(placement.scale > 0);

@@ -2,6 +2,7 @@
 //! swapping a rewritten copy in for the original.
 
 use std::{
+    ffi::OsStr,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     thread,
@@ -36,8 +37,9 @@ const RESERVED: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
+/// Text as Windows takes it: UTF-16, ended with a zero.
+pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
 }
 
 /// Why Windows won't take a name, in plain words, or `None` if it will.
@@ -196,7 +198,7 @@ fn from_parts(parts: DateTime) -> SYSTEMTIME {
 /// A moment as the date and time in UTC, to the second.
 pub fn utc_parts(time: SystemTime) -> DateTime {
     let file_time = to_file_time(time);
-    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut utc = SYSTEMTIME::default();
     // SAFETY: both are locals that live until the call returns.
     unsafe { FileTimeToSystemTime(&file_time, &mut utc) };
     to_parts(utc)
@@ -205,10 +207,7 @@ pub fn utc_parts(time: SystemTime) -> DateTime {
 /// The moment a UTC date and time names.
 pub fn from_utc(parts: DateTime) -> Option<SystemTime> {
     let utc = from_parts(parts);
-    let mut file_time = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
+    let mut file_time = FILETIME::default();
     // SAFETY: both are locals that live until the call returns.
     (unsafe { SystemTimeToFileTime(&utc, &mut file_time) } != 0).then(|| from_file_time(file_time))
 }
@@ -216,7 +215,7 @@ pub fn from_utc(parts: DateTime) -> Option<SystemTime> {
 /// A moment as the date and time on this PC's clock, to the second.
 pub fn local_parts(time: SystemTime) -> DateTime {
     let utc = from_parts(utc_parts(time));
-    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut local = SYSTEMTIME::default();
     // SAFETY: a null time zone means this PC's, and both are locals.
     if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0 {
         // The first hours of 1601, which are before Windows' first moment west of Greenwich.
@@ -228,7 +227,7 @@ pub fn local_parts(time: SystemTime) -> DateTime {
 /// The moment a date and time on this PC's clock names.
 pub fn from_local(parts: DateTime) -> Option<SystemTime> {
     let local = from_parts(parts);
-    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut utc = SYSTEMTIME::default();
     // SAFETY: a null time zone means this PC's, and both are locals.
     if unsafe { TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut utc) } == 0 {
         return None;
@@ -392,11 +391,7 @@ pub fn free_space(folder: &Path) -> Option<u64> {
 /// person who installed it.
 pub fn default_apps_link() -> &'static str {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    let key: Vec<u16> = r"Software\RegisteredApplications"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let name: Vec<u16> = "BareClip".encode_utf16().chain([0]).collect();
+    let (key, name) = (wide(r"Software\RegisteredApplications"), wide("BareClip"));
     let mut size = 0_u32;
     // SAFETY: the names are nul-terminated, and asking for the size only reads no data.
     let for_everyone = unsafe {
@@ -451,7 +446,7 @@ pub fn is_default_player() -> bool {
 fn every_type_opens_in_bareclip(opens_with: impl Fn(&str) -> Option<String>) -> bool {
     let mut types = crate::text::PLAYER_VIDEO_EXTENSIONS
         .iter()
-        .chain(&crate::text::PLAYER_AUDIO_EXTENSIONS);
+        .chain(&crate::text::AUDIO_EXTENSIONS);
     types.all(|extension| {
         opens_with(extension).is_some_and(|opener| {
             // Picking bareclip.exe by browsing for it in Open with names the program instead.

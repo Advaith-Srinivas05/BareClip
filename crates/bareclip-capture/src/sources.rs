@@ -11,7 +11,8 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
         },
     },
     core::BOOL,
@@ -33,8 +34,6 @@ pub struct Offered {
     /// The main screen, which starts chosen.
     pub is_main: bool,
 }
-
-const MONITORINFOF_PRIMARY: u32 = 1;
 
 fn rect_size(rect: RECT) -> (u32, u32) {
     (

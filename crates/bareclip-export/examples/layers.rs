@@ -1,6 +1,6 @@
 //! The compositor's speed test: three stacked 1080p60 videos, decoded and drawn as fast as they
-//! can go, the way a layered project will be once layers can be made. Needs a real GPU, and is
-//! only meaningful in a release build.
+//! can go, the way a layered project is. Needs a real GPU, and is only meaningful in a release
+//! build.
 //!
 //! `cargo run --release -p bareclip-export --example layers -- [frames]`
 
@@ -150,21 +150,25 @@ fn preview_style(sources: &[PathBuf], frames: u32) -> (f64, String) {
     (started.elapsed().as_secs_f64(), name)
 }
 
-fn export_style(sources: &[PathBuf], frames: u32, output: &Path) -> (f64, String) {
-    let mut compositor = Compositor::new(WIDTH, HEIGHT).expect("the GPU opens");
-    let mut writer = VideoSink::create(
+/// A full-size video to write into.
+fn sink(output: &Path) -> VideoSink {
+    VideoSink::create(
         output,
         &VideoSettings {
             width: WIDTH,
             height: HEIGHT,
             frame_rate: (RATE as i32, 1),
-            bit_rate: 20_000_000,
             sound_tracks: Vec::new(),
             quality: bareclip_media::Quality::default(),
             format: bareclip_media::VideoFormat::H264,
         },
     )
-    .expect("the file can be written");
+    .expect("the file can be written")
+}
+
+fn export_style(sources: &[PathBuf], frames: u32, output: &Path) -> (f64, String) {
+    let mut compositor = Compositor::new(WIDTH, HEIGHT).expect("the GPU opens");
+    let mut writer = sink(output);
     let encoder = writer.encoder_name().to_owned();
     let feeds = feeds(sources);
     let started = Instant::now();
@@ -180,19 +184,7 @@ fn export_style(sources: &[PathBuf], frames: u32, output: &Path) -> (f64, String
 /// A mixed project's everyday frame: one smaller video scaled up, read back and encoded.
 fn scaled_export(source: &Path, frames: u32, output: &Path) -> f64 {
     let mut compositor = Compositor::new(WIDTH, HEIGHT).expect("the GPU opens");
-    let mut writer = VideoSink::create(
-        output,
-        &VideoSettings {
-            width: WIDTH,
-            height: HEIGHT,
-            frame_rate: (RATE as i32, 1),
-            bit_rate: 20_000_000,
-            sound_tracks: Vec::new(),
-            quality: bareclip_media::Quality::default(),
-            format: bareclip_media::VideoFormat::H264,
-        },
-    )
-    .expect("the file can be written");
+    let mut writer = sink(output);
     let feed = feed(source.to_owned());
     let started = Instant::now();
     for _ in 0..frames {
@@ -211,19 +203,7 @@ fn scaled_export(source: &Path, frames: u32, output: &Path) -> f64 {
 }
 
 fn single_export(source: &Path, frames: u32, output: &Path) -> f64 {
-    let mut writer = VideoSink::create(
-        output,
-        &VideoSettings {
-            width: WIDTH,
-            height: HEIGHT,
-            frame_rate: (RATE as i32, 1),
-            bit_rate: 20_000_000,
-            sound_tracks: Vec::new(),
-            quality: bareclip_media::Quality::default(),
-            format: bareclip_media::VideoFormat::H264,
-        },
-    )
-    .expect("the file can be written");
+    let mut writer = sink(output);
     let feed = feed(source.to_owned());
     let started = Instant::now();
     for _ in 0..frames {

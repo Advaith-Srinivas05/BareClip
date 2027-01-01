@@ -32,7 +32,7 @@ use windows::{
     core::{IInspectable, Interface},
 };
 
-use crate::Source;
+use crate::{PictureSource, Source};
 
 /// One picture of what is being recorded.
 #[derive(Clone, Debug)]
@@ -41,8 +41,6 @@ pub struct Picture {
     pub height: u32,
     /// Blue, green, red and alpha, a row of `width` pixels at a time with nothing between rows.
     pub bgra: Vec<u8>,
-    /// When Windows says it was shown, in 100-nanosecond steps of the performance counter.
-    pub shown_at: i64,
 }
 
 /// What the capture's thread and the recording share.
@@ -111,7 +109,6 @@ impl ScreenCapture {
                 };
                 let frame = pool.TryGetNextFrame()?;
                 let content = frame.ContentSize()?;
-                let shown_at = frame.SystemRelativeTime()?.Duration;
                 let surface = frame.Surface()?;
                 let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
                 // SAFETY: the surface is a Direct3D 11 texture, which is what is asked for.
@@ -119,7 +116,7 @@ impl ScreenCapture {
                 let Ok(mut copier) = copier.lock() else {
                     return Ok(());
                 };
-                if let Some(picture) = copier.copy_out(&texture, content, shown_at)?
+                if let Some(picture) = copier.copy_out(&texture, content)?
                     && let Ok(mut latest) = shared.lock()
                 {
                     latest.picture = Some(picture);
@@ -161,14 +158,10 @@ impl ScreenCapture {
             size: (size.Width.max(0) as u32, size.Height.max(0) as u32),
         })
     }
+}
 
-    /// The size it started at. A window can change size later, which its pictures say.
-    pub fn size(&self) -> (u32, u32) {
-        self.size
-    }
-
-    /// The newest picture, and how many have arrived so far, if any has.
-    pub fn latest(&self) -> Option<(Picture, u64)> {
+impl PictureSource for ScreenCapture {
+    fn latest(&self) -> Option<(Picture, u64)> {
         let latest = self.latest.lock().ok()?;
         latest
             .picture
@@ -176,9 +169,9 @@ impl ScreenCapture {
             .map(|picture| (picture, latest.count))
     }
 
-    /// How many pictures have arrived so far.
-    pub fn count(&self) -> u64 {
-        self.latest.lock().map_or(0, |latest| latest.count)
+    /// The size it started at. A window can change size later, which its pictures say.
+    fn size(&self) -> (u32, u32) {
+        self.size
     }
 }
 
@@ -195,7 +188,6 @@ impl Copier {
         &mut self,
         texture: &ID3D11Texture2D,
         content: SizeInt32,
-        shown_at: i64,
     ) -> windows::core::Result<Option<Picture>> {
         let mut description = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: the texture is live and the description is filled in by the call.
@@ -251,7 +243,6 @@ impl Copier {
             width,
             height,
             bgra,
-            shown_at,
         }))
     }
 }
@@ -437,6 +428,5 @@ pub(crate) mod tests {
         );
         let [r, g, b] = middle_of(&picture);
         assert_eq!([r, g, b], [200, 40, 90]);
-        assert!(picture.shown_at > 0);
     }
 }

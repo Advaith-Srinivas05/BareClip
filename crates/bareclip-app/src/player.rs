@@ -166,7 +166,7 @@ fn video_worker(
                     notify,
                 );
             }
-            Ok(DecodeStep::Skipped { .. }) => {}
+            Ok(DecodeStep::Skipped) => {}
             Ok(DecodeStep::End) => {
                 seek_target = None;
                 playing = false;
@@ -191,9 +191,9 @@ fn video_worker(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlayState {
     Paused,
-    /// Getting pictures and sound ready to start at once when asked, some time from now.
+    /// Getting pictures ready to start at once when asked, some time from now.
     Prepared,
-    /// Waiting for the first picture and enough sound.
+    /// Waiting for the first picture.
     Starting,
     Playing,
 }
@@ -232,10 +232,9 @@ impl Player {
         sharp: bool,
         notify: Notify,
     ) -> Result<Self, String> {
-        let path = info.path.clone();
+        let worker_path = info.path.clone();
         let (commands, command_receiver) = mpsc::channel();
         let (event_sender, events) = mpsc::sync_channel(FRAME_CHANNEL);
-        let worker_path = path.clone();
         let worker = thread::Builder::new()
             .name("bareclip-video".to_owned())
             .spawn(move || {

@@ -30,9 +30,9 @@ use crate::{
 /// The details being read, and the thread reading them.
 type DetailsRead = (Receiver<Result<MediaDetails, String>>, JoinHandle<()>);
 
-/// How wide the card is, and the room it keeps from the bars, the window's edge and the picture.
 /// Why a fact can't be changed while a trim of the file is being saved.
 pub const TRIM_SAVING: &str = "Wait for the trim to finish saving, then try again.";
+/// How wide the card is, and the room it keeps from the bars, the window's edge and the picture.
 pub const CARD_WIDTH: f32 = 340.0;
 pub const CARD_MARGIN: f32 = 8.0;
 const CARD_RADIUS: f32 = 8.0;
@@ -1031,7 +1031,6 @@ fn changeable_fact(ui: &mut egui::Ui, palette: &Palette, name: &str, text: &str)
     );
     job.wrap.max_width = FACT_NAME_WIDTH;
     job.wrap.max_rows = 1;
-    job.wrap.overflow_character = Some('…');
     let label = ui.painter().layout_job(job);
     let height = (value.size().y.max(label.size().y) + EDIT_INSET * 2.0).max(EDIT_ROW_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());

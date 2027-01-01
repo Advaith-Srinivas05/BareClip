@@ -7,8 +7,8 @@ mod recorder;
 mod screen;
 mod sources;
 
-pub use app_sound::{APP_SOUND_RATE, AppSound, window_process};
+pub use app_sound::AppSound;
 pub use camera::{Camera, CameraCapture, CameraMode, CameraState, CameraView, cameras};
-pub use recorder::{PictureSource, ScreenRecording, ScreenReport, ScreenSettings, SoundFeed};
+pub use recorder::{PictureSource, ScreenRecording, ScreenSettings, SoundFeed};
 pub use screen::{Picture, ScreenCapture};
 pub use sources::{Offered, Source, screens, windows};

@@ -2,7 +2,7 @@
 //! while it is written, so a crash keeps what was recorded.
 
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -30,44 +30,20 @@ struct Control {
     written: AtomicU64,
 }
 
-/// What a finished recording holds.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RecordingReport {
-    pub path: PathBuf,
-    pub seconds: f64,
-}
-
 /// A recording in progress. Dropping it without stopping finishes the file anyway.
 pub struct SoundRecording {
     control: Arc<Control>,
-    worker: Option<JoinHandle<Result<RecordingReport, MediaError>>>,
+    worker: Option<JoinHandle<Result<f64, MediaError>>>,
 }
 
 impl SoundRecording {
     /// Starts writing what comes out of `queue`, stereo at `rate`, to `path`. Anything already
     /// waiting in the queue was heard before this started, so it is left out. Fails if the file
     /// can't be made.
+    ///
+    /// Started `paused`, it makes the file but keeps nothing until `set_paused(false)`, so it can
+    /// begin at the same moment as other recordings that take longer to get ready.
     pub fn start(
-        path: &Path,
-        queue: Consumer<f32>,
-        rate: u32,
-        label: SoundLabel,
-    ) -> Result<Self, MediaError> {
-        Self::start_with(path, queue, rate, label, false)
-    }
-
-    /// Makes the file like `start`, but keeps nothing until `set_paused(false)`, so it can begin
-    /// at the same moment as other recordings that take longer to get ready.
-    pub fn start_paused(
-        path: &Path,
-        queue: Consumer<f32>,
-        rate: u32,
-        label: SoundLabel,
-    ) -> Result<Self, MediaError> {
-        Self::start_with(path, queue, rate, label, true)
-    }
-
-    fn start_with(
         path: &Path,
         mut queue: Consumer<f32>,
         rate: u32,
@@ -127,10 +103,7 @@ impl SoundRecording {
                 write(&mut file, &rest, &shared)?;
             }
             file.finish()?;
-            Ok(RecordingReport {
-                path,
-                seconds: shared.written.load(Ordering::Acquire) as f64 / f64::from(SOUND_RATE),
-            })
+            Ok(shared.written.load(Ordering::Acquire) as f64 / f64::from(SOUND_RATE))
         });
         match started.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -141,10 +114,7 @@ impl SoundRecording {
                 let _ = worker.join();
                 Err(error)
             }
-            Err(_) => match worker.join() {
-                Ok(Err(error)) => Err(error),
-                _ => Err(MediaError::Cancelled),
-            },
+            Err(_) => Err(MediaError::Cancelled),
         }
     }
 
@@ -177,12 +147,12 @@ impl SoundRecording {
         self.worker.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
-    /// Writes what is still waiting and finishes the file.
-    pub fn stop(mut self) -> Result<RecordingReport, MediaError> {
+    /// Writes what is still waiting and finishes the file. Gives its length in seconds.
+    pub fn stop(mut self) -> Result<f64, MediaError> {
         self.finish()
     }
 
-    fn finish(&mut self) -> Result<RecordingReport, MediaError> {
+    fn finish(&mut self) -> Result<f64, MediaError> {
         self.control.stop.store(true, Ordering::Release);
         match self.worker.take().map(JoinHandle::join) {
             Some(Ok(result)) => result,
@@ -219,6 +189,7 @@ mod tests {
     use rtrb::{Producer, RingBuffer};
     use std::{
         fs,
+        path::PathBuf,
         process::{Command, Stdio},
         time::Instant,
     };
@@ -287,10 +258,10 @@ mod tests {
                 let _ = producer.push(0.5);
             }
             let recording =
-                SoundRecording::start(&path, consumer, rate, label()).expect("it starts");
+                SoundRecording::start(&path, consumer, rate, label(), false).expect("it starts");
             feed(&mut producer, rate, 2.0, capacity);
-            let report = recording.stop().expect("it finishes");
-            assert!((report.seconds - 2.0).abs() < 0.03, "{report:?}");
+            let seconds = recording.stop().expect("it finishes");
+            assert!((seconds - 2.0).abs() < 0.03, "{seconds} s");
             let length = length_of(&path);
             assert!((length - 2.0).abs() < 0.05, "{rate}: {length}");
         }
@@ -301,7 +272,8 @@ mod tests {
         let path = folder("paused").join("paused.m4a");
         let capacity = 48_000 * CHANNELS;
         let (mut producer, consumer) = RingBuffer::new(capacity);
-        let recording = SoundRecording::start(&path, consumer, 48_000, label()).expect("it starts");
+        let recording =
+            SoundRecording::start(&path, consumer, 48_000, label(), false).expect("it starts");
         feed(&mut producer, 48_000, 1.0, capacity);
         recording.set_paused(true);
         assert!(recording.is_paused());
@@ -343,7 +315,7 @@ mod tests {
         let capacity = 48_000 * CHANNELS;
         let (mut producer, consumer) = RingBuffer::new(capacity);
         let recording =
-            SoundRecording::start_paused(&path, consumer, 48_000, label()).expect("it starts");
+            SoundRecording::start(&path, consumer, 48_000, label(), true).expect("it starts");
         assert!(recording.is_paused());
         feed(&mut producer, 48_000, 1.0, capacity);
         assert_eq!(recording.seconds(), 0.0);
@@ -359,7 +331,8 @@ mod tests {
         let path = folder("muted").join("muted.m4a");
         let capacity = 48_000 * CHANNELS;
         let (mut producer, consumer) = RingBuffer::new(capacity);
-        let recording = SoundRecording::start(&path, consumer, 48_000, label()).expect("it starts");
+        let recording =
+            SoundRecording::start(&path, consumer, 48_000, label(), false).expect("it starts");
         recording.set_muted(true);
         assert!(recording.is_muted());
         feed(&mut producer, 48_000, 1.0, capacity);
@@ -382,7 +355,7 @@ mod tests {
     fn a_file_that_cant_be_made_says_so_at_once() {
         let (_, consumer) = RingBuffer::new(16);
         let path = Path::new(r"Z:\no\such\folder\here.m4a");
-        assert!(SoundRecording::start(path, consumer, 48_000, label()).is_err());
+        assert!(SoundRecording::start(path, consumer, 48_000, label(), false).is_err());
     }
 
     #[test]
@@ -390,7 +363,8 @@ mod tests {
         let path = folder("ended").join("ended.m4a");
         let capacity = 48_000 * CHANNELS;
         let (mut producer, consumer) = RingBuffer::new(capacity);
-        let recording = SoundRecording::start(&path, consumer, 48_000, label()).expect("it starts");
+        let recording =
+            SoundRecording::start(&path, consumer, 48_000, label(), false).expect("it starts");
         feed(&mut producer, 48_000, 3.0, capacity);
         wait_until_written(&recording, 2.97);
         assert!(!recording.has_ended());
@@ -426,9 +400,14 @@ mod tests {
         let folder = PathBuf::from(folder);
         let capacity = 48_000 * CHANNELS;
         let (mut producer, consumer) = RingBuffer::new(capacity);
-        let recording =
-            SoundRecording::start(&folder.join("cut short.m4a"), consumer, 48_000, label())
-                .expect("it starts");
+        let recording = SoundRecording::start(
+            &folder.join("cut short.m4a"),
+            consumer,
+            48_000,
+            label(),
+            false,
+        )
+        .expect("it starts");
         // Sound arrives half a second at a time, each piece written before the next comes.
         for second in 0..60 {
             feed(&mut producer, 48_000, 0.5, capacity);

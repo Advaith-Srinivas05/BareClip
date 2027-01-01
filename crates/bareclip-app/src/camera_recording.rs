@@ -16,10 +16,10 @@ use bareclip_capture::{
 };
 
 use super::recording::{
-    COLUMN_GAP, GROUP_GAP, HEADPHONES_NOTE, MicSource, PICTURE_WIDTH, Recorded, WIDE_BAR_WIDTH,
-    choice_heading, folder_box, in_column, local_time, meter, meter_fill, pause_button,
-    picture_spot, place_bar, recording_name, shown_microphone, sound_switch, stop_button,
-    time_label, unused_path,
+    BAR_REDRAW, COLUMN_GAP, GROUP_GAP, HEADPHONES_NOTE, METER_FALL, MicSource, PICTURE_WIDTH,
+    Recorded, START_WAIT_SECONDS, WIDE_BAR_WIDTH, choice_heading, folder_box, in_column,
+    level_meter, local_time, meter_fill, pause_button, picture_spot, place_bar, recording_name,
+    shown_microphone, sound_switch, stop_button, time_label, unused_path,
 };
 use super::screen_recording::{quality_menu, shrunk};
 use super::*;
@@ -36,9 +36,6 @@ const PREVIEW_WIDTH: u32 = 360;
 /// The live picture's height in the slim row shown while recording.
 const SLIM_PREVIEW_HEIGHT: f32 = 36.0;
 const SLIM_METER_WIDTH: f32 = 96.0;
-const COUNTDOWN_SECONDS: f64 = 3.0;
-/// How long to wait for the video to start moving before recording without it.
-const START_WAIT_SECONDS: f64 = 1.0;
 
 /// A camera being read, or something standing in for one in tests.
 pub(super) struct CameraSource {
@@ -70,10 +67,6 @@ pub(super) fn open_real_camera(camera: &Camera, mode: Option<CameraMode>) -> Cam
     }
 }
 
-pub(super) fn list_real_cameras() -> Vec<Camera> {
-    bareclip_capture::cameras()
-}
-
 /// Where the live picture's corners take their colours from: swapped left for right when
 /// mirrored, so the picture shows like a mirror without copying it.
 pub(super) fn preview_uv(mirrored: bool) -> egui::Rect {
@@ -84,16 +77,16 @@ pub(super) fn preview_uv(mirrored: bool) -> egui::Rect {
     }
 }
 
-/// Draws a live picture mirrored, as large as fits `spot` and in its middle.
+/// Draws a live picture as large as fits `spot` and in its middle, and gives where that is.
 pub(super) fn draw_live_picture(
     painter: &egui::Painter,
     spot: egui::Rect,
     picture: &TextureHandle,
-) {
-    let size = picture.size_vec2();
-    let scale = (spot.width() / size.x).min(spot.height() / size.y);
-    let shown = egui::Rect::from_center_size(spot.center(), size * scale);
-    painter.image(picture.id(), shown, preview_uv(true), Color32::WHITE);
+    mirrored: bool,
+) -> egui::Rect {
+    let shown = fitted(picture.size_vec2(), spot);
+    painter.image(picture.id(), shown, preview_uv(mirrored), Color32::WHITE);
+    shown
 }
 
 /// The cameras on offer, the one open, and its live picture: what a bar that records a camera
@@ -525,12 +518,7 @@ impl Editor {
         }
         let path = unused_path(&folder, &recording_name("Camera", local_time(), "mp4"));
         let settings = camera_settings(mode, bar.quality);
-        let start = if along {
-            ScreenRecording::start_paused
-        } else {
-            ScreenRecording::start
-        };
-        match start(&path, Box::new(source), sounds, settings) {
+        match ScreenRecording::start(&path, Box::new(source), sounds, settings, along) {
             Ok(recording) => {
                 let marker = self
                     .app_folder
@@ -660,7 +648,7 @@ impl Editor {
         };
         if let Some(Ok(microphone)) = &bar.microphone {
             bar.microphone_level =
-                (bar.microphone_level * 0.85).max(meter_fill(microphone.level.take()));
+                (bar.microphone_level * METER_FALL).max(meter_fill(microphone.level.take()));
         }
         bar.pick.refresh(ctx, now);
     }
@@ -670,7 +658,7 @@ impl Editor {
         if self.camera_bar.is_none() {
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ctx.request_repaint_after(BAR_REDRAW);
         let now = ctx.input(|input| input.time);
         self.refresh_camera_bar(ctx, now);
         self.advance_camera_bar(now);
@@ -716,7 +704,7 @@ impl Editor {
         let stage = self.stage_rect;
         let live_picture = |ui: &mut egui::Ui, spot: egui::Rect| {
             if let Some(texture) = &bar.pick.preview {
-                draw_live_picture(ui.painter(), spot, texture);
+                draw_live_picture(ui.painter(), spot, texture, true);
             }
         };
         let area = egui::Area::new(egui::Id::unique("camera_bar")).order(egui::Order::Foreground);
@@ -752,7 +740,7 @@ impl Editor {
                                         .on_hover_text(text::lost_note(lost));
                                 } else if settings.camera_microphone {
                                     ui.allocate_ui(vec2(SLIM_METER_WIDTH, 10.0), |ui| {
-                                        meter(ui, palette, bar.microphone_level);
+                                        level_meter(ui, palette, bar.microphone_level);
                                     });
                                 }
                                 ui.add_space(4.0);
@@ -869,9 +857,13 @@ impl Editor {
                                     "Quality",
                                     QUALITY_WIDTH,
                                     |ui| {
-                                        if let Some(quality) =
-                                            quality_menu(ui, palette, bar.quality, QUALITY_WIDTH)
-                                        {
+                                        if let Some(quality) = quality_menu(
+                                            ui,
+                                            palette,
+                                            "Quality",
+                                            bar.quality,
+                                            QUALITY_WIDTH,
+                                        ) {
                                             asked = Asked::Quality(quality);
                                         }
                                     },
@@ -904,11 +896,7 @@ impl Editor {
         match asked {
             Asked::Nothing => {}
             Asked::Record => {
-                let wait = if self.settings.countdown {
-                    COUNTDOWN_SECONDS
-                } else {
-                    0.0
-                };
+                let wait = self.countdown_seconds();
                 if let Some(bar) = &mut self.camera_bar {
                     bar.stage = CameraStage::Counting(now + wait);
                 }

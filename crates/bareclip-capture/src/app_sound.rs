@@ -49,9 +49,9 @@ use windows::{
 use crate::Source;
 
 /// The rate the sound comes at. Windows changes the program's own rate to it.
-pub const APP_SOUND_RATE: u32 = 48_000;
+const APP_SOUND_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
-/// How much sound the queue holds before the oldest is lost, in seconds.
+/// How much sound the queue holds before new sound is lost, in seconds.
 const QUEUE_SECONDS: usize = 4;
 /// How long Windows may take to start listening.
 const ACTIVATE_WAIT: Duration = Duration::from_secs(5);
@@ -64,7 +64,7 @@ const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
 /// The program that owns a window, by its process id, or `None` for a screen or a window that's
 /// gone.
-pub fn window_process(source: Source) -> Option<u32> {
+fn window_process(source: Source) -> Option<u32> {
     let Source::Window(handle) = source else {
         return None;
     };

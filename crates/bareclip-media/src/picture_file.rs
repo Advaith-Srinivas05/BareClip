@@ -8,7 +8,7 @@ use ffmpeg_next::{Packet, Rational, codec, encoder, ffi, format::Pixel, frame, s
 
 use crate::{
     error::MediaError,
-    full::{DecodedPicture, PictureReader, coefficients_of},
+    full::{DecodedPicture, PictureReader, coefficients_of, packed_rows},
 };
 
 /// A picture as rows of red, green and blue, with nothing between rows.
@@ -67,12 +67,7 @@ fn to_rgb(picture: &DecodedPicture) -> Result<FullPicture, MediaError> {
     }
     let mut converted = frame::Video::empty();
     context.run(decoded, &mut converted)?;
-    let row = width as usize * 3;
-    let stride = converted.stride(0);
-    let mut rgb = Vec::with_capacity(row * height as usize);
-    for line in converted.data(0).chunks(stride).take(height as usize) {
-        rgb.extend_from_slice(&line[..row]);
-    }
+    let rgb = packed_rows(&converted, 0, width as usize * 3, height as usize);
     Ok(FullPicture { width, height, rgb })
 }
 

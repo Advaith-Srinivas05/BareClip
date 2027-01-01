@@ -83,27 +83,11 @@ impl Orientation {
         }
     }
 
-    /// A picture of `width` by `height` samples of `bytes` each, with rows `stride` bytes apart,
-    /// turned and packed tightly.
-    pub(crate) fn turn_samples(
-        self,
-        data: &[u8],
-        size: (usize, usize),
-        stride: usize,
-        bytes: usize,
-    ) -> Vec<u8> {
-        match bytes {
-            1 => self.turn_fixed::<1>(data, size, stride),
-            2 => self.turn_fixed::<2>(data, size, stride),
-            4 => self.turn_fixed::<4>(data, size, stride),
-            _ => unreachable!("samples are 1, 2 or 4 bytes"),
-        }
-    }
-
-    /// The same for samples of `N` bytes. Which way to turn is settled once for the whole picture
+    /// A picture of `width` by `height` samples of `N` bytes each, with rows `stride` bytes apart,
+    /// turned and packed tightly. Which way to turn is settled once for the whole picture
     /// rather than for every pixel, which took a 1080p picture from 8.5 ms to 3.4 ms. Working in
     /// small squares to help the processor's cache was slower, at 11 ms.
-    fn turn_fixed<const N: usize>(
+    pub(crate) fn turn_samples<const N: usize>(
         self,
         data: &[u8],
         (width, height): (usize, usize),
@@ -139,7 +123,7 @@ impl Orientation {
             return rgba;
         }
         let size = (width as usize, height as usize);
-        self.turn_samples(&rgba, size, size.0 * 4, 4)
+        self.turn_samples::<4>(&rgba, size, size.0 * 4)
     }
 
     /// A picture in the usual 4:2:0 layout, with eight bits a sample, turned.
@@ -155,11 +139,10 @@ impl Orientation {
                     picture.height().div_ceil(2) as usize,
                 )
             };
-            let samples = self.turn_samples(
+            let samples = self.turn_samples::<1>(
                 picture.data(plane),
                 (from_width, from_height),
                 picture.stride(plane),
-                1,
             );
             let (to_width, _) = self.turned_size(from_width as u32, from_height as u32);
             let to_width = to_width as usize;
@@ -169,9 +152,6 @@ impl Orientation {
                 into[row * stride..][..to_width].copy_from_slice(values);
             }
         }
-        turned.set_pts(picture.pts());
-        turned.set_color_space(picture.color_space());
-        turned.set_color_range(picture.color_range());
         turned
     }
 }
@@ -237,7 +217,7 @@ mod tests {
         // 3 x 2, each row padded to 4 bytes: 1 2 3 / 4 5 6.
         let data = [1, 2, 3, 0, 4, 5, 6, 0];
 
-        let turned = Orientation::QuarterClockwise.turn_samples(&data, (3, 2), 4, 1);
+        let turned = Orientation::QuarterClockwise.turn_samples::<1>(&data, (3, 2), 4);
 
         // Turned a quarter clockwise, the bottom left comes to the top left.
         assert_eq!(turned, [4, 1, 5, 2, 6, 3]);
@@ -247,7 +227,7 @@ mod tests {
     fn samples_of_several_bytes_move_whole() {
         let data = [1, 1, 2, 2, 3, 3, 4, 4];
 
-        let turned = Orientation::HalfTurn.turn_samples(&data, (2, 2), 4, 2);
+        let turned = Orientation::HalfTurn.turn_samples::<2>(&data, (2, 2), 4);
 
         assert_eq!(turned, [4, 4, 3, 3, 2, 2, 1, 1]);
     }

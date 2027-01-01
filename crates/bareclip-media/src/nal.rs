@@ -4,8 +4,6 @@
 //! unit with its length in front. Decoder settings also live in a header in those
 //! files, so they have to be copied back into the stream after a re-encoded part.
 
-const START_CODE_LONG: [u8; 4] = [0, 0, 0, 1];
-
 /// Whether extra data is in the length-prefixed form used by MP4 and MKV. Data in
 /// the other form starts with a start code rather than a version number of 1.
 pub fn is_length_prefixed(extradata: &[u8]) -> bool {
@@ -109,17 +107,11 @@ pub fn hevc_parameter_sets(extradata: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(units)
 }
 
-/// Settings units joined in the same packaging as the stream that will carry them.
-pub fn join_units(units: &[Vec<u8>], length_size: Option<usize>) -> Vec<u8> {
+/// Settings units joined, each with its length in front, as in the stream that will carry them.
+pub fn join_units(units: &[Vec<u8>], length_size: usize) -> Vec<u8> {
     let mut output = Vec::new();
     for unit in units {
-        match length_size {
-            Some(size) => push_length_prefixed(&mut output, unit, size),
-            None => {
-                output.extend_from_slice(&START_CODE_LONG);
-                output.extend_from_slice(unit);
-            }
-        }
+        push_length_prefixed(&mut output, unit, length_size);
     }
     output
 }
@@ -215,16 +207,12 @@ mod tests {
     }
 
     #[test]
-    fn settings_can_be_joined_in_either_packaging() {
+    fn settings_are_joined_with_their_lengths() {
         let units = vec![vec![0x67, 0xaa], vec![0x68]];
 
         assert_eq!(
-            join_units(&units, Some(4)),
+            join_units(&units, 4),
             [0, 0, 0, 2, 0x67, 0xaa, 0, 0, 0, 1, 0x68]
-        );
-        assert_eq!(
-            join_units(&units, None),
-            [0, 0, 0, 1, 0x67, 0xaa, 0, 0, 0, 1, 0x68]
         );
     }
 

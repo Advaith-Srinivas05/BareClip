@@ -96,19 +96,8 @@ impl Editor {
 
     /// The panel itself, the same width as a clip's tools so moving between them moves nothing.
     pub(super) fn captions_panel(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        let frame = panel_card(palette.surface, Margin::same(14))
-            .corner_radius(CornerRadius::same(PANEL_RADIUS));
-        self.right_side_panel(ui, "captions_panel", frame, |this, ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Captions").font(fonts::strong(15.0)));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close = IconButton::new(palette, Kind::Ghost, icons::X, "Close captions")
-                        .size(PANEL_CLOSE_SIZE, 16.0);
-                    if ui.add(close).clicked() {
-                        this.right_panel = None;
-                    }
-                });
-            });
+        let names = ("Captions", "Close captions");
+        self.right_side_panel(ui, palette, "captions_panel", names, |this, ui| {
             ui.add_space(10.0);
             let rows = this.caption_rows();
             ui.horizontal(|ui| {

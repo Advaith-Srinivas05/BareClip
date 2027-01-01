@@ -645,7 +645,10 @@ fn a_song_shows_its_cover_and_one_without_shows_the_logo_and_name() {
     let ctx = context();
     let mut viewer = opened(&ctx, &make_song("cover", true));
     wait_for(&ctx, &mut viewer, "the cover", |viewer| {
-        viewer.file.as_ref().is_some_and(|file| file.cover_read)
+        viewer
+            .file
+            .as_ref()
+            .is_some_and(|file| file.arrivals.is_none())
     });
     let cover = viewer
         .file
@@ -663,7 +666,10 @@ fn a_song_shows_its_cover_and_one_without_shows_the_logo_and_name() {
 
     let mut viewer = opened(&ctx, &make_song("no-cover", false));
     wait_for(&ctx, &mut viewer, "the cover's read", |viewer| {
-        viewer.file.as_ref().is_some_and(|file| file.cover_read)
+        viewer
+            .file
+            .as_ref()
+            .is_some_and(|file| file.arrivals.is_none())
     });
     assert!(viewer.file.as_ref().unwrap().cover.is_none());
     // The logo with the name beside it stands in, centred, in the theme's own colours.
@@ -2184,7 +2190,7 @@ fn trimmer_on(ctx: &egui::Context, path: &Path) -> Viewer {
             .as_ref()
             .is_some_and(|file| file.frames.is_some() || file.is_sound())
     });
-    viewer.open_trimmer(ctx);
+    viewer.open_trimmer();
     viewer
 }
 
@@ -2244,7 +2250,7 @@ fn the_handles_land_on_frames_never_cross_and_keep_at_least_one_frame() {
 
     frame(&ctx, &mut viewer, press(Key::Escape));
     assert!(!viewer.is_trimming(), "Escape leaves the trimmer");
-    viewer.open_trimmer(&ctx);
+    viewer.open_trimmer();
     let range = viewer.trim_range().unwrap();
     assert_eq!(range.start, Ticks(0), "and forgets the handles");
 }
@@ -2770,12 +2776,18 @@ fn draw_player_screens_in(theme: egui::Theme, suffix: &str) {
 
     let mut viewer = opened(&ctx, &make_song("screens-cover", true));
     wait_for(&ctx, &mut viewer, "the cover", |viewer| {
-        viewer.file.as_ref().is_some_and(|file| file.cover_read)
+        viewer
+            .file
+            .as_ref()
+            .is_some_and(|file| file.arrivals.is_none())
     });
     shoot(&mut viewer, vec![], "player-09-song-with-cover");
     let mut viewer = opened(&ctx, &make_song("screens-plain", false));
     wait_for(&ctx, &mut viewer, "the cover's read", |viewer| {
-        viewer.file.as_ref().is_some_and(|file| file.cover_read)
+        viewer
+            .file
+            .as_ref()
+            .is_some_and(|file| file.arrivals.is_none())
     });
     shoot(&mut viewer, vec![], "player-10-song-without-cover");
 

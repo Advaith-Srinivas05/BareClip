@@ -9,10 +9,12 @@ use bareclip_core::tracks::TrackTarget;
 use bareclip_media::{MediaError, SoundLabel};
 use rtrb::Consumer;
 
+use super::camera_recording::microphone_choice;
+use super::screen_recording::{quality_menu, size_menu};
 use super::*;
 use crate::{
     hotkeys::{RecordingKey, Shortcut, shortcut_problem},
-    storage::{CutShort, RecordingMarker, RecordingQuality, RecordingSize},
+    storage::{CutShort, RecordingMarker},
 };
 
 /// How long the countdown before a recording lasts, in seconds.
@@ -24,13 +26,13 @@ const SLIM_METER_WIDTH: f32 = 120.0;
 /// The quietest sound the meter shows, in decibels. Anything quieter is an empty meter.
 const METER_FLOOR_DB: f32 = -60.0;
 /// How much of the meter's reading stays from one frame to the next, so it falls smoothly.
-const METER_FALL: f32 = 0.85;
+pub(super) const METER_FALL: f32 = 0.85;
 /// How long to wait for the video to start moving before recording without it.
-const START_WAIT_SECONDS: f64 = 1.0;
+pub(super) const START_WAIT_SECONDS: f64 = 1.0;
 /// How far up from the picture's bottom edge the bar sits.
 const BAR_LIFT: f32 = 16.0;
 /// How often the bar redraws while it's open, for the meter and the running time.
-const BAR_REDRAW: Duration = Duration::from_millis(33);
+pub(super) const BAR_REDRAW: Duration = Duration::from_millis(33);
 /// How often a recording under way is looked at while nothing is drawn, as when BareClip's window
 /// is minimised.
 const CHECK_EVERY: Duration = Duration::from_millis(250);
@@ -111,13 +113,7 @@ pub(super) fn pick_real_folder(from: &Path) -> Option<PathBuf> {
 
 /// A recording's running time in whole seconds, such as `0:07`, or `1:02:07` past an hour.
 pub(super) fn recording_time(seconds: f64) -> String {
-    let whole = seconds.max(0.0).floor() as u64;
-    let (hours, minutes, rest) = (whole / 3600, whole / 60 % 60, whole % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{rest:02}")
-    } else {
-        format!("{minutes}:{rest:02}")
-    }
+    text::whole_time(Ticks::from_seconds(seconds.max(0.0)))
 }
 
 /// The running time, in a space that stays the same width as it grows.
@@ -284,11 +280,6 @@ impl RecordBar {
     pub(super) fn problem(&self) -> Option<&str> {
         self.source.as_ref().err().map(String::as_str)
     }
-}
-
-/// The level meter, for the screen recording bar too.
-pub(super) fn meter(ui: &mut egui::Ui, palette: &Palette, fill: f32) {
-    level_meter(ui, palette, fill);
 }
 
 /// A sound to record, as a switch with how loud it is beside it while it's on, or why it can't
@@ -580,11 +571,13 @@ impl Editor {
         });
     }
 
-    fn microphone_name(&self) -> String {
-        self.record_bar.as_ref().map_or_else(
-            || shown_microphone(None, &[]),
-            |bar| shown_microphone(bar.chosen_microphone.as_ref(), &bar.microphones),
-        )
+    /// How long to count down before recording. Without a countdown, it ends straight away.
+    pub(super) fn countdown_seconds(&self) -> f64 {
+        if self.settings.countdown {
+            COUNTDOWN_SECONDS
+        } else {
+            0.0
+        }
     }
 
     /// Picks a microphone for this recording only. Settings' default stays as it is.
@@ -625,7 +618,7 @@ impl Editor {
             title: Some("Microphone".to_owned()),
             language: None,
         };
-        match SoundRecording::start(&path, queue, source.rate, label) {
+        match SoundRecording::start(&path, queue, source.rate, label, false) {
             Ok(recording) => {
                 let marker = self
                     .app_folder
@@ -875,12 +868,7 @@ impl Editor {
         };
         let level = bar.shown_level;
         let problem = bar.problem().map(str::to_owned);
-        let microphones: Vec<String> = bar
-            .microphones
-            .iter()
-            .map(|microphone| microphone.name.clone())
-            .collect();
-        let shown_microphone = self.microphone_name();
+        let shown_mic = shown_microphone(bar.chosen_microphone.as_ref(), &bar.microphones);
         let folder = bar
             .folder
             .clone()
@@ -960,22 +948,12 @@ impl Editor {
                             });
                         }
                         None => {
-                            let shown = shown_microphone.clone();
-                            let name = format!("Microphone: {shown}");
                             let width = ui.available_width();
-                            let button =
-                                ui.add(components::Dropdown::new(palette, &name, &shown, width));
-                            let menu_width = components::menu_width(&button);
-                            egui::Popup::menu(&button).show(|ui| {
-                                for microphone in &microphones {
-                                    let item =
-                                        MenuItem::choice(palette, microphone, *microphone == shown)
-                                            .width(menu_width);
-                                    if ui.add(item).clicked() {
-                                        asked = Asked::Microphone(microphone.clone());
-                                    }
-                                }
-                            });
+                            if let Some(name) =
+                                microphone_choice(ui, palette, &bar.microphones, &shown_mic, width)
+                            {
+                                asked = Asked::Microphone(name);
+                            }
                         }
                     }
                     ui.add_space(12.0);
@@ -1036,13 +1014,8 @@ impl Editor {
         match asked {
             Asked::Nothing => {}
             Asked::Record => {
+                let wait = self.countdown_seconds();
                 if let Some(bar) = &mut self.record_bar {
-                    // Without a countdown, it ends straight away.
-                    let wait = if self.settings.countdown {
-                        COUNTDOWN_SECONDS
-                    } else {
-                        0.0
-                    };
                     bar.stage = BarStage::Counting(now + wait);
                     self.advance_record_bar(now);
                 }
@@ -1068,12 +1041,7 @@ impl Editor {
                 self.save_settings();
             }
             Asked::Browse => {
-                let from = self
-                    .record_bar
-                    .as_ref()
-                    .and_then(|bar| bar.folder.clone())
-                    .unwrap_or_else(|| self.recordings_folder());
-                if let Some(picked) = (self.pick_folder)(&from)
+                if let Some(picked) = (self.pick_folder)(&folder)
                     && let Some(bar) = &mut self.record_bar
                 {
                     bar.folder = Some(picked);
@@ -1226,26 +1194,14 @@ impl Editor {
                 SETTINGS_MENU_WIDTH,
                 |ui| {
                     let shown = self.settings.screen_size;
-                    let current = text::recording_size_name(shown, None);
-                    let name = format!("Screen recording size: {current}");
-                    let button = ui.add(components::Dropdown::new(
-                        palette,
-                        &name,
-                        &current,
-                        SETTINGS_MENU_WIDTH,
-                    ));
-                    let width = components::menu_width(&button);
-                    egui::Popup::menu(&button).show(|ui| {
-                        for size in RecordingSize::ALL {
-                            let label = text::recording_size_name(size, None);
-                            let item =
-                                MenuItem::choice(palette, &label, size == shown).width(width);
-                            if ui.add(item).clicked() && size != shown {
-                                self.settings.screen_size = size;
-                                changed = true;
-                            }
-                        }
-                    });
+                    let label = "Screen recording size";
+                    if let Some(size) =
+                        size_menu(ui, palette, label, (shown, None), SETTINGS_MENU_WIDTH)
+                        && size != shown
+                    {
+                        self.settings.screen_size = size;
+                        changed = true;
+                    }
                 },
             );
             components::settings_divider(ui, palette);
@@ -1256,26 +1212,14 @@ impl Editor {
                 SETTINGS_MENU_WIDTH,
                 |ui| {
                     let shown = self.settings.recording_quality;
-                    let current = text::quality_name(shown.into());
-                    let name = format!("Recording quality: {current}");
-                    let button = ui.add(components::Dropdown::new(
-                        palette,
-                        &name,
-                        current,
-                        SETTINGS_MENU_WIDTH,
-                    ));
-                    let width = components::menu_width(&button);
-                    egui::Popup::menu(&button).show(|ui| {
-                        for quality in RecordingQuality::ALL {
-                            let label = text::quality_name(quality.into());
-                            let item =
-                                MenuItem::choice(palette, label, quality == shown).width(width);
-                            if ui.add(item).clicked() && quality != shown {
-                                self.settings.recording_quality = quality;
-                                changed = true;
-                            }
-                        }
-                    });
+                    let label = "Recording quality";
+                    if let Some(quality) =
+                        quality_menu(ui, palette, label, shown, SETTINGS_MENU_WIDTH)
+                        && quality != shown
+                    {
+                        self.settings.recording_quality = quality;
+                        changed = true;
+                    }
                 },
             );
         });
@@ -1465,7 +1409,7 @@ impl Editor {
 }
 
 /// How loud the microphone is, as a bar that fills from the left.
-fn level_meter(ui: &mut egui::Ui, palette: &Palette, fill: f32) {
+pub(super) fn level_meter(ui: &mut egui::Ui, palette: &Palette, fill: f32) {
     let (id, rect) = ui.allocate_space(vec2(ui.available_width(), METER_HEIGHT));
     paint_meter(ui, palette, rect, id, ("Microphone", fill));
 }

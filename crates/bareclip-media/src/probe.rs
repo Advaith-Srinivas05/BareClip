@@ -20,7 +20,6 @@ use crate::{error::MediaError, tags, turn::Orientation};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoInfo {
-    pub stream_index: usize,
     pub codec: String,
     pub width: u32,
     pub height: u32,
@@ -36,7 +35,6 @@ pub struct VideoInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioInfo {
-    pub stream_index: usize,
     pub codec: String,
     pub channels: u16,
     pub sample_rate: u32,
@@ -58,7 +56,6 @@ impl VideoInfo {
     /// What stands in for the picture of a file that only has sound.
     fn no_picture() -> Self {
         Self {
-            stream_index: 0,
             codec: String::new(),
             width: 0,
             height: 0,
@@ -77,6 +74,14 @@ impl MediaInfo {
         self.video.codec.is_empty()
     }
 
+    /// What messages call this file.
+    pub fn file_name(&self) -> String {
+        self.path.file_name().map_or_else(
+            || "A video".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    }
+
     /// Whether this file is one picture, like a PNG.
     pub fn is_still(&self) -> bool {
         self.duration == STILL_LENGTH
@@ -91,12 +96,6 @@ fn is_image_format(name: &str) -> bool {
 /// Why two videos cannot be joined by copying, in words for the user. They must share
 /// a picture format and matching audio tracks, or a player could not read the result.
 pub fn join_problem(first: &MediaInfo, other: &MediaInfo) -> Option<String> {
-    let name = |info: &MediaInfo| {
-        info.path.file_name().map_or_else(
-            || "A video".to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        )
-    };
     let reason = if first.video.codec != other.video.codec {
         format!(
             "uses {} video instead of {}",
@@ -127,8 +126,8 @@ pub fn join_problem(first: &MediaInfo, other: &MediaInfo) -> Option<String> {
     };
     Some(format!(
         "{} {reason}, so it can't be copied together with {}.",
-        name(other),
-        name(first)
+        other.file_name(),
+        first.file_name()
     ))
 }
 
@@ -176,7 +175,6 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
                 .flatten()
                 .unwrap_or_else(|| orientation.turned_size(decoder.width(), decoder.height()));
             VideoInfo {
-                stream_index: video_stream.index(),
                 codec: codec.name().to_owned(),
                 width,
                 height,
@@ -218,7 +216,6 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
         let decoder = context.decoder().audio()?;
         let metadata = stream.metadata();
         audio.push(AudioInfo {
-            stream_index: stream.index(),
             codec: codec.name().to_owned(),
             channels: decoder.channels(),
             sample_rate: decoder.rate(),
@@ -357,7 +354,6 @@ mod tests {
             size_bytes: 1,
             duration: Ticks(1),
             video: VideoInfo {
-                stream_index: 0,
                 codec: "h264".to_owned(),
                 width: 2560,
                 height: 1440,
@@ -368,7 +364,6 @@ mod tests {
                 orientation: Orientation::Upright,
             },
             audio: vec![AudioInfo {
-                stream_index: 1,
                 codec: "aac".to_owned(),
                 channels: 2,
                 sample_rate: 48_000,

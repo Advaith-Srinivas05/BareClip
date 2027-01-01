@@ -6,9 +6,8 @@ use ffmpeg_next::{
     ChannelLayout, ffi, format::Sample, format::sample::Type as SampleType, software::resampling,
 };
 
-use crate::MediaError;
+use crate::{MediaError, full::SOUND_CHANNELS};
 
-const CHANNELS: usize = 2;
 /// More than FFmpeg's resampling filter keeps back between blocks.
 const HELD_BACK: i32 = 256;
 
@@ -34,7 +33,7 @@ impl RateChange {
     /// Converts a block of interleaved stereo samples. A little is held back to smooth the join
     /// with the next block, so blocks don't come out exactly in proportion, but the total does.
     pub fn run(&mut self, samples: &[f32]) -> Result<Vec<f32>, MediaError> {
-        let frames = samples.len() / CHANNELS;
+        let frames = samples.len() / SOUND_CHANNELS;
         if frames == 0 {
             return Ok(Vec::new());
         }
@@ -58,7 +57,7 @@ impl RateChange {
             }
             // What the filter holds back isn't counted when draining, so leave room for it.
             let room = room + HELD_BACK;
-            let mut output = vec![0.0f32; room as usize * CHANNELS];
+            let mut output = vec![0.0f32; room as usize * SOUND_CHANNELS];
             let output_plane = output.as_mut_ptr().cast::<u8>();
             // Draining is asked for with no list of input planes at all.
             let planes = if input.is_null() {
@@ -70,7 +69,7 @@ impl RateChange {
             if made < 0 {
                 return Err(ffmpeg_next::Error::from(made).into());
             }
-            output.truncate(made as usize * CHANNELS);
+            output.truncate(made as usize * SOUND_CHANNELS);
             Ok(output)
         }
     }
@@ -96,7 +95,7 @@ mod tests {
     fn rising_crossings(samples: &[f32], rate: u32) -> Vec<f64> {
         samples
             .iter()
-            .step_by(CHANNELS)
+            .step_by(SOUND_CHANNELS)
             .copied()
             .collect::<Vec<_>>()
             .windows(2)
@@ -115,12 +114,12 @@ mod tests {
         let mut change = RateChange::new(48_000, 44_100).unwrap();
 
         let mut output = Vec::new();
-        for block in input.chunks(480 * CHANNELS) {
+        for block in input.chunks(480 * SOUND_CHANNELS) {
             output.extend(change.run(block).unwrap());
         }
         output.extend(change.finish().unwrap());
 
-        let frames = output.len() / CHANNELS;
+        let frames = output.len() / SOUND_CHANNELS;
         assert!((frames as i64 - 88_200).abs() <= 2, "{frames} frames");
         let before = rising_crossings(&input, 48_000);
         let after = rising_crossings(&output, 44_100);

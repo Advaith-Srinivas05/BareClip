@@ -194,7 +194,7 @@ fn rounded(corners: &[Point], radius: f32) -> Vec<Point> {
 
 /// A rectangle with its corners rounded by `radius`.
 fn rounded_box(width: f32, height: f32, radius: f32) -> Vec<Point> {
-    rounded(&rectangle(0.0, 0.0, width, height)[1..], radius).rotated_to_top()
+    from_the_top(rounded(&rectangle(0.0, 0.0, width, height)[1..], radius))
 }
 
 /// An ellipse's points with a speech bubble's tail taking the place of those along its lower edge
@@ -213,31 +213,25 @@ fn with_tail(points: Vec<Point>, middle_y: f32, from: f32, to: f32, tip: Point) 
     }
 }
 
-trait FromTheTop {
-    /// The same points, starting from the one nearest the middle of the top, so something drawn
-    /// round starts there.
-    fn rotated_to_top(self) -> Self;
-}
-
-impl FromTheTop for Vec<Point> {
-    fn rotated_to_top(mut self) -> Self {
-        let Some(top) = self.iter().map(|point| point.1).reduce(f32::min) else {
-            return self;
-        };
-        let left = self.iter().map(|point| point.0).fold(f32::MAX, f32::min);
-        let right = self.iter().map(|point| point.0).fold(f32::MIN, f32::max);
-        let middle = (left + right) / 2.0;
-        let start = self
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let score = |p: &Point| (p.0 - middle).abs() + (p.1 - top).abs() * 4.0;
-                score(a).total_cmp(&score(b))
-            })
-            .map_or(0, |(index, _)| index);
-        self.rotate_left(start);
-        self
-    }
+/// The same points, starting from the one nearest the middle of the top, so something drawn
+/// round starts there.
+fn from_the_top(mut points: Vec<Point>) -> Vec<Point> {
+    let Some(top) = points.iter().map(|point| point.1).reduce(f32::min) else {
+        return points;
+    };
+    let left = points.iter().map(|point| point.0).fold(f32::MAX, f32::min);
+    let right = points.iter().map(|point| point.0).fold(f32::MIN, f32::max);
+    let middle = (left + right) / 2.0;
+    let start = points
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let score = |p: &Point| (p.0 - middle).abs() + (p.1 - top).abs() * 4.0;
+            score(a).total_cmp(&score(b))
+        })
+        .map_or(0, |(index, _)| index);
+    points.rotate_left(start);
+    points
 }
 
 /// A shape round its middle whose reach changes with the angle.
@@ -320,13 +314,12 @@ fn outline_of(key: &str) -> Outline {
         "diamond" => closed(vec![(0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5)]),
         "pentagon" => closed(polygon(5)),
         "hexagon" => closed(polygon(6)),
-        "octagon" => closed(
+        "octagon" => closed(from_the_top(
             polygon(8)
                 .into_iter()
                 .map(|(x, y)| rotate((x, y), 22.5))
-                .collect::<Vec<_>>()
-                .rotated_to_top(),
-        ),
+                .collect(),
+        )),
         "pill" => closed(rounded_box(1.0, 0.45, 0.225)),
         "arch" => {
             let mut points = ellipse((0.35, 0.35), (0.35, 0.35), -90.0, 0.25);
@@ -343,7 +336,7 @@ fn outline_of(key: &str) -> Outline {
         "semicircle" => {
             let mut points = ellipse((0.0, 0.0), (1.0, 1.0), 180.0, 0.5);
             points.push((1.0, 0.0));
-            closed(points.rotated_to_top())
+            closed(from_the_top(points))
         }
         "quarter-circle" => {
             let mut points = ellipse((0.0, 1.0), (1.0, 1.0), -90.0, 0.25);
@@ -460,7 +453,7 @@ fn outline_of(key: &str) -> Outline {
                 .position(|point| point.1 > 0.64 && point.0 < 0.5)
                 .unwrap_or(0);
             points.splice(bottom..bottom, [(0.35, 0.65), (0.22, 0.85), (0.24, 0.65)]);
-            closed(points.rotated_to_top())
+            closed(from_the_top(points))
         }
         "speech-bubble" => closed(with_tail(
             ellipse((0.5, 0.4), (0.5, 0.36), -90.0, 1.0),
@@ -533,7 +526,7 @@ fn outline_of(key: &str) -> Outline {
         "leaf" => {
             let mut points = bezier([(0.0, 1.0), (0.0, 0.3), (0.4, 0.0), (1.0, 0.0)], 32);
             points.extend(bezier([(1.0, 0.0), (1.0, 0.6), (0.7, 1.0), (0.0, 1.0)], 32));
-            closed(points.rotated_to_top())
+            closed(from_the_top(points))
         }
         "drop" => {
             let mut points = bezier([(0.5, 0.0), (0.6, 0.25), (1.0, 0.5), (1.0, 0.75)], 24);
@@ -865,6 +858,14 @@ impl Canvas {
         pixel[3] = amount + pixel[3] * (1.0 - amount);
     }
 
+    /// Covers all of it with a colour.
+    fn cover(&mut self, colour: Colour) {
+        let [red, green, blue] = float(colour);
+        for pixel in self.rgba.as_chunks_mut::<4>().0 {
+            *pixel = [red, green, blue, 1.0];
+        }
+    }
+
     /// Lays a colour through a mask from `zeno`, with `amount` of it showing at most.
     fn lay_mask(&mut self, mask: &[u8], place: zeno::Placement, colour: Colour, amount: f32) {
         let colour = float(colour);
@@ -903,12 +904,14 @@ impl Canvas {
         self.lay_mask(&mask, place, colour, amount);
     }
 
-    /// Draws along runs with a round-ended pen `width` pixels wide.
+    /// Draws along runs with a round-ended pen `width` pixels wide. A shape's outline keeps its
+    /// corners sharp with `Join::Miter`.
     fn stroke(
         &mut self,
         runs: &[Run],
         at: &dyn Fn(Point) -> Point,
         width: f32,
+        join: Join,
         colour: Colour,
         amount: f32,
     ) {
@@ -917,31 +920,7 @@ impl Canvas {
             return;
         }
         let mut pen = Stroke::new(width);
-        pen.cap(Cap::Round).join(Join::Round);
-        let (mask, place) = Mask::with_scratch(&commands, &mut self.scratch)
-            .style(pen)
-            .render();
-        self.lay_mask(&mask, place, colour, amount);
-    }
-
-    /// Draws along runs keeping their corners sharp, as a shape's outline should, while ends
-    /// stay round for a line still being drawn.
-    fn stroke_sharp(
-        &mut self,
-        runs: &[Run],
-        at: &dyn Fn(Point) -> Point,
-        width: f32,
-        colour: Colour,
-        amount: f32,
-    ) {
-        let commands = commands(runs, at, false);
-        if commands.is_empty() || width <= 0.0 {
-            return;
-        }
-        let mut pen = Stroke::new(width);
-        pen.cap(Cap::Round)
-            .join(Join::Miter)
-            .miter_limit(SHARPEST_CORNER);
+        pen.cap(Cap::Round).join(join).miter_limit(SHARPEST_CORNER);
         let (mask, place) = Mask::with_scratch(&commands, &mut self.scratch)
             .style(pen)
             .render();
@@ -989,8 +968,6 @@ fn commands(runs: &[Run], at: &dyn Fn(Point) -> Point, filling: bool) -> Vec<Com
 
 /// How a drawn item is laid out for one picture.
 struct Layout {
-    /// How many pixels its longer side covers, at rest.
-    pixels: f32,
     /// How many pixels thick its lines are.
     line: f32,
     size: (u32, u32),
@@ -1040,7 +1017,7 @@ fn layout(outline: &Outline, art: &Art, pixels: f32, room: f32, sharp: bool) -> 
         (outline.width * pixels * room + margin * 2.0).ceil() as u32,
         (outline.height * pixels * room + margin * 2.0).ceil() as u32,
     );
-    Layout { pixels, line, size }
+    Layout { line, size }
 }
 
 /// Draws a shape or annotation, as it is at one moment of its motion.
@@ -1061,8 +1038,8 @@ fn draw_placed(
     let half = (outline.width / 2.0, outline.height / 2.0);
     let at = |(x, y): Point| {
         (
-            middle.0 + (x - half.0) * layout.pixels * stretch[0],
-            middle.1 + (y - half.1) * layout.pixels * stretch[1],
+            middle.0 + (x - half.0) * pixels * stretch[0],
+            middle.1 + (y - half.1) * pixels * stretch[1],
         )
     };
 
@@ -1084,25 +1061,16 @@ fn draw_placed(
         return canvas.into_picture();
     }
 
-    let partly = frame.drawn < 1.0 || frame.rubbed > 0.0;
-    let drawn = part_of(&outline.runs, frame.rubbed, frame.drawn);
     if let Some(fill) = art.fill.filter(|_| entry.kind == ArtKind::Shape) {
         // A shape that draws its outline fills in as the outline finishes, and one rubbed out
         // fades as it goes.
-        let amount = if partly {
-            (frame.drawn * frame.drawn - frame.rubbed).max(0.0)
-        } else {
-            1.0
-        };
+        let amount = (frame.drawn * frame.drawn - frame.rubbed).max(0.0);
         canvas.fill(&outline.runs, &at, fill, amount);
     }
     if layout.line > 0.0 {
-        let runs = if partly { &drawn } else { &outline.runs };
-        if sharp {
-            canvas.stroke_sharp(runs, &at, layout.line, art.line_colour(), 1.0);
-        } else {
-            canvas.stroke(runs, &at, layout.line, art.line_colour(), 1.0);
-        }
+        let drawn = part_of(&outline.runs, frame.rubbed, frame.drawn);
+        let join = if sharp { Join::Miter } else { Join::Round };
+        canvas.stroke(&drawn, &at, layout.line, join, art.line_colour(), 1.0);
     }
     canvas.into_picture()
 }
@@ -1164,7 +1132,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
                     let point =
                         |t: f32| (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
                     let run = Run::open(vec![point(t0), point(t1)]);
-                    paint.stroke(&[run], &identity, shorter * 0.012, colour, 1.0);
+                    paint.stroke(&[run], &identity, shorter * 0.012, Join::Round, colour, 1.0);
                 }
             }
         }
@@ -1201,6 +1169,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
                     &[Run::open(points)],
                     &identity,
                     shorter * 0.012,
+                    Join::Round,
                     colour,
                     1.0,
                 );
@@ -1217,7 +1186,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
                     Run::open(vec![(mx - cross, my), (mx + cross, my)]),
                     Run::open(vec![(mx, my - cross), (mx, my + cross)]),
                 ];
-                paint.stroke(&lines, &identity, shorter * 0.005, colour, 1.0);
+                paint.stroke(&lines, &identity, shorter * 0.005, Join::Round, colour, 1.0);
                 let battery = rectangle(
                     w - inset - reach * 0.9,
                     inset + reach * 0.4,
@@ -1228,6 +1197,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
                     &[Run::closed(battery)],
                     &identity,
                     shorter * 0.005,
+                    Join::Round,
                     colour,
                     1.0,
                 );
@@ -1268,6 +1238,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
                 std::slice::from_ref(&edge),
                 &identity,
                 shorter * 0.04,
+                Join::Round,
                 colour,
                 1.0,
             );
@@ -1279,6 +1250,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
                 &[edge],
                 &identity,
                 shorter * 0.008,
+                Join::Round,
                 mix(colour, [255, 255, 255], 0.65),
                 1.0,
             );
@@ -1296,12 +1268,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
             ((x - 0.5).hypot((y - 0.5) * h / w) * 1.6).min(1.0)
         }),
         "split" => {
-            paint.fill(
-                &[Run::closed(rectangle(0.0, 0.0, w, h))],
-                &identity,
-                colour,
-                1.0,
-            );
+            paint.cover(colour);
             let half = Run::closed(vec![(w * 0.62, 0.0), (w, 0.0), (w, h), (w * 0.38, h)]);
             paint.fill(&[half], &identity, second, 1.0);
         }
@@ -1320,12 +1287,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
             );
         }
         "soft-shapes" => {
-            paint.fill(
-                &[Run::closed(rectangle(0.0, 0.0, w, h))],
-                &identity,
-                colour,
-                1.0,
-            );
+            paint.cover(colour);
             let mut shapes = Canvas::new(width, height);
             for (index, (x, y, r)) in [(0.2, 0.25, 0.3), (0.8, 0.3, 0.25), (0.55, 0.85, 0.35)]
                 .iter()
@@ -1346,12 +1308,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
             }
         }
         "dot-grid" | "stripes" | "graph-paper" => {
-            paint.fill(
-                &[Run::closed(rectangle(0.0, 0.0, w, h))],
-                &identity,
-                colour,
-                1.0,
-            );
+            paint.cover(colour);
             let step = shorter / 12.0;
             match entry.key {
                 "dot-grid" => {
@@ -1397,7 +1354,7 @@ fn draw_covering(art: &Art, entry: &ArtItem, canvas: (u32, u32), seconds: f32) -
                         } else {
                             shorter * 0.0012
                         };
-                        paint.stroke(&[line], &identity, width.max(1.0), second, 1.0);
+                        paint.stroke(&[line], &identity, width.max(1.0), Join::Round, second, 1.0);
                     }
                 }
             }
@@ -1432,13 +1389,7 @@ fn ring(paint: &mut Canvas, (w, h): Point, edge: f32, radius: f32, colour: Colou
 /// A thin border `edge` thick, `inset` in from the canvas's edges.
 fn ring_at(paint: &mut Canvas, (w, h): Point, inset: f32, edge: f32, colour: Colour) {
     let line = Run::closed(rectangle(inset, inset, w - inset * 2.0, h - inset * 2.0));
-    let mut pen = Stroke::new(edge);
-    pen.join(Join::Miter);
-    let commands = commands(&[line], &|point| point, false);
-    let (mask, place) = Mask::with_scratch(&commands, &mut paint.scratch)
-        .style(pen)
-        .render();
-    paint.lay_mask(&mask, place, colour, 1.0);
+    paint.stroke(&[line], &|point| point, edge, Join::Miter, colour, 1.0);
 }
 
 /// A phone, laptop or monitor's outline in the middle of the canvas, with its screen see-through.
@@ -1660,7 +1611,14 @@ fn dust(paint: &mut Canvas, colour: Colour, seconds: f32) {
             (x, 0.0),
             (x + shorter * 0.01 * (noise(seed + 2) - 0.5), h),
         ]);
-        paint.stroke(&[line], &|point| point, shorter * 0.0015, colour, 0.5);
+        paint.stroke(
+            &[line],
+            &|point| point,
+            shorter * 0.0015,
+            Join::Round,
+            colour,
+            0.5,
+        );
     }
 }
 
@@ -1728,6 +1686,7 @@ fn rain(paint: &mut Canvas, colour: Colour, seconds: f32) {
             &[streak],
             &|point| point,
             (shorter * 0.0018).max(1.0),
+            Join::Round,
             colour,
             amount,
         );
@@ -1737,7 +1696,8 @@ fn rain(paint: &mut Canvas, colour: Colour, seconds: f32) {
 /// Draws a title that is something from the library, at the size it shows at so it stays sharp.
 pub(crate) fn draw_art_title(title: &Title, art: &Art, canvas: (u32, u32)) -> TitleDrawing {
     let entry = art.entry();
-    let (picture, shrink) = picture_at(title, art, canvas, rest_frame(entry), 1.0);
+    let picture = picture_at(title, art, canvas, rest_frame(entry), 1.0);
+    let shrink = f64::from(drawn_shrink(title, entry, canvas, 1.0));
     TitleDrawing {
         scale: scale_for_pixels((picture.width, picture.height), canvas, shrink),
         picture,
@@ -1758,30 +1718,29 @@ fn rest_frame(entry: &ArtItem) -> ArtFrame {
     }
 }
 
-/// The picture for one moment, and how much smaller than it shows it was drawn.
+/// How much smaller than it shows something is drawn.
+fn drawn_shrink(title: &Title, entry: &ArtItem, canvas: (u32, u32), room: f32) -> f32 {
+    if entry.kind.fills_canvas() {
+        return canvas_shrink(entry);
+    }
+    // One too big to draw is drawn smaller and shown larger.
+    (LARGEST_SIDE / (shown_pixels(title, canvas) * room)).min(1.0)
+}
+
+/// The picture for one moment.
 fn picture_at(
     title: &Title,
     art: &Art,
     canvas: (u32, u32),
     frame: ArtFrame,
     room: f32,
-) -> (StillPicture, f64) {
+) -> StillPicture {
     let entry = art.entry();
     if entry.kind.fills_canvas() {
-        let picture = draw_covering(art, entry, canvas, frame.seconds);
-        return (picture, f64::from(canvas_shrink(entry)));
+        return draw_covering(art, entry, canvas, frame.seconds);
     }
-    let mut pixels = shown_pixels(title, canvas);
-    let mut shrink = 1.0;
-    // Too big to draw, so it is drawn smaller and shown larger.
-    if pixels * room > LARGEST_SIDE {
-        shrink = LARGEST_SIDE / (pixels * room);
-        pixels *= shrink;
-    }
-    (
-        draw_placed(art, entry, pixels, frame, room),
-        f64::from(shrink),
-    )
+    let pixels = shown_pixels(title, canvas) * drawn_shrink(title, entry, canvas, room);
+    draw_placed(art, entry, pixels, frame, room)
 }
 
 /// Something from the library whose picture changes as it moves, ready to draw any moment.
@@ -1799,13 +1758,12 @@ impl MovingArt {
         let stretches = motion.kind == ArtKind::Shape
             && matches!(motion.natural, Natural::Squash | Natural::Wobble);
         let room = if stretches { STRETCH_ROOM } else { 1.0 };
-        let (_, shrink) = picture_at(title, art, canvas, rest_frame(art.entry()), room);
         Self {
             title: title.clone(),
             art: art.clone(),
             canvas,
             room,
-            shrink,
+            shrink: f64::from(drawn_shrink(title, art.entry(), canvas, room)),
         }
     }
 
@@ -1815,7 +1773,7 @@ impl MovingArt {
 
     pub(crate) fn frame(&self, stage: bareclip_core::motion::Stage) -> StillPicture {
         let frame = self.art.motion().frame(stage);
-        picture_at(&self.title, &self.art, self.canvas, frame, self.room).0
+        picture_at(&self.title, &self.art, self.canvas, frame, self.room)
     }
 }
 

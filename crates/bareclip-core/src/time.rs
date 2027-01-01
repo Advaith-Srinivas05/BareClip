@@ -41,7 +41,7 @@ impl Ticks {
     }
 }
 
-/// Shows a time as hours, minutes, seconds and hundredths, such as `00:01:24.18`.
+/// Shows a time as hours, minutes, seconds and hundredths, such as `1:24.18`.
 /// Rounds down, so a time never displays as later than it is.
 pub fn format_timecode(time: Ticks) -> String {
     let negative = time.0 < 0;
@@ -77,7 +77,9 @@ pub fn clock_needs_hours(length: Ticks) -> bool {
     length.0 >= TICKS_PER_SECOND * 3600
 }
 
-fn round_div(numerator: i128, denominator: i128) -> i128 {
+/// Divides, rounding to the nearest whole number either way, because `/` alone would round towards
+/// zero and treat moves left and right differently.
+pub(crate) fn round_div(numerator: i128, denominator: i128) -> i128 {
     let half = denominator / 2;
     if numerator >= 0 {
         (numerator + half) / denominator

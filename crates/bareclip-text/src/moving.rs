@@ -4,7 +4,7 @@
 
 use bareclip_core::{
     canvas::Colour,
-    motion::{BoxMove, Finish, LetterMove, Running, Stage, TitleMotion},
+    motion::{BoxMove, Finish, LetterMove, Running, Stage, TitleMotion, ease_out},
     picture::StillPicture,
     title::{Title, TitleShape, scale_for_pixels},
 };
@@ -13,17 +13,16 @@ use cosmic_text::Color;
 use crate::{
     art::MovingArt,
     draw::{
-        Area, Ink, Paint, Plan, draw_title_with_logo, font_for, letter_pixels, plan_title,
-        reach_past_words, star_at, word_colours,
+        Area, Ink, LARGEST_SIDE, Paint, Plan, STARS, draw_title, draw_title_with_logo, font_for,
+        letter_pixels, plan_title, reach_past_words, star_at, word_colours,
     },
     fonts::{Engine, engine},
 };
 
 /// Room around the picture for parts to move into, as a share of how tall the letters are.
 const ROOM: f32 = 1.6;
-/// The largest picture a frame can be, so that it always fits on the GPU.
-const LARGEST_SIDE: u32 = 4096;
-const SPARK_COLOURS: [Colour; 3] = [[255, 214, 90], [120, 230, 160], [255, 110, 150]];
+/// Every other burst of a firework, between those in the accent colour.
+const SPARK_COLOUR: Colour = [255, 214, 90];
 /// How wide the darker band at a sweep's edge is, as a share of the canvas.
 const SWEEP_BAND: f32 = 0.3;
 /// How much darker the ring around an opening circle is, and a sweep's leading band.
@@ -31,15 +30,6 @@ const DARKER: f32 = 0.75;
 const WHITE: Colour = [255, 255, 255];
 /// Full colour: nothing changes it.
 const UNTINTED: [f32; 3] = [1.0; 3];
-
-/// Which lot of words, or what else, a letter belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    Mark,
-    First,
-    Star,
-    Second,
-}
 
 /// A small picture, and where it sits in the frame.
 #[derive(Clone)]
@@ -86,7 +76,8 @@ struct Letter {
     swept: Option<Sprite>,
     /// How far it sits from the words' middle, from -1 to 1.
     place: f32,
-    part: Part,
+    /// Whether it is in the second lot of words.
+    second_line: bool,
     /// Which word it is in, counting through both lots of words.
     word: usize,
 }
@@ -96,7 +87,6 @@ pub struct MovingTitle {
     title: Title,
     motion: TitleMotion,
     canvas: (u32, u32),
-    logo: Option<StillPicture>,
     rest_size: (u32, u32),
     frame_size: (u32, u32),
     /// Shown smaller than it is drawn, if it was too big to draw at its real size.
@@ -280,11 +270,6 @@ fn smooth_noise(x: f32, y: f32) -> f32 {
     top + (bottom - top) * ease_y
 }
 
-fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
 fn darker(colour: Colour) -> Colour {
     colour.map(|part| (f32::from(part) * DARKER) as u8)
 }
@@ -341,6 +326,32 @@ fn fill_circle(
         for px in left..right {
             let away = (px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y);
             let amount = (radius + 0.5 - away).clamp(0.0, 1.0);
+            if amount > 0.0 {
+                blend_pixel(frame, width, px as usize, py as usize, colour, amount);
+            }
+        }
+    }
+}
+
+/// A thin circle of colour.
+fn ring(
+    frame: &mut [u8],
+    (width, height): (usize, usize),
+    (x, y): (f32, f32),
+    radius: f32,
+    colour: Colour,
+    fade: f32,
+) {
+    let thick = 1.6;
+    let reach = radius + thick + 1.0;
+    let left = ((x - reach) as i32).max(0);
+    let right = ((x + reach) as i32).min(width as i32);
+    let top = ((y - reach) as i32).max(0);
+    let bottom = ((y + reach) as i32).min(height as i32);
+    for py in top..bottom {
+        for px in left..right {
+            let away = ((px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y) - radius).abs();
+            let amount = (thick + 0.5 - away).clamp(0.0, 1.0) * fade;
             if amount > 0.0 {
                 blend_pixel(frame, width, px as usize, py as usize, colour, amount);
             }
@@ -458,7 +469,6 @@ impl MovingTitle {
                 title: title.clone(),
                 motion: title.style.motion(),
                 canvas,
-                logo: None,
                 rest_size: (1, 1),
                 frame_size: (1, 1),
                 shrink: 1.0,
@@ -474,21 +484,15 @@ impl MovingTitle {
                 art: Some(Box::new(MovingArt::prepare(title, art, canvas))),
             };
         }
-        let mut title = title.clone();
-        if title.style.motion().finish == Finish::Karaoke {
-            // Each letter is painted in its colour, and the swept copy in the accent's.
-            title.second_text.clear();
-        }
         let motion = title.style.motion();
-        let rest = draw_title_with_logo(&title, canvas, logo);
+        let rest = draw_title_with_logo(title, canvas, logo);
         let rest_size = (rest.picture.width, rest.picture.height);
         let shrink = Self::shrink_of(canvas, rest_size, rest.scale);
-        let pixels = letter_pixels(&title, canvas) * shrink as f32;
+        let pixels = letter_pixels(title, canvas) * shrink as f32;
         let mut moving = Self {
             title: title.clone(),
             motion,
             canvas,
-            logo: logo.cloned(),
             rest_size,
             frame_size: rest_size,
             shrink,
@@ -509,25 +513,22 @@ impl MovingTitle {
         {
             return moving;
         }
-        let (font, _) = font_for(&title);
+        let (font, _) = font_for(title);
         let font = font.to_owned();
         let mut engine = engine();
-        let plan = plan_title(&mut engine, &title, &font, canvas, pixels);
-        moving.lay_out_parts(&mut engine, &plan);
+        let plan = plan_title(&mut engine, title, &font, canvas, pixels);
+        moving.lay_out_parts(&mut engine, &plan, logo);
         moving
     }
 
     /// How much smaller than its real size it was drawn.
     fn shrink_of(canvas: (u32, u32), size: (u32, u32), scale: i32) -> f64 {
         let at_real_size = scale_for_pixels(size, canvas, 1.0);
-        if scale == at_real_size {
-            return 1.0;
-        }
         f64::from(at_real_size) / f64::from(scale.max(1))
     }
 
     #[allow(clippy::too_many_lines)] // It sets out every part of a title in one place.
-    fn lay_out_parts(&mut self, engine: &mut Engine, plan: &Plan) {
+    fn lay_out_parts(&mut self, engine: &mut Engine, plan: &Plan, logo: Option<&StillPicture>) {
         let title = self.title.clone();
         let look = title.style.look();
         let pixels = self.pixels;
@@ -569,10 +570,7 @@ impl MovingTitle {
                 Sprite::from_paint(paint, area.x + left - 1.0, area.y + top - 1.0)
             };
             // The fill behind an intro whose own boxes move stays put.
-            let stays = index < plan.layout.fixed_boxes && self.motion.boxes != BoxMove::Grow
-                || index < plan.layout.fixed_boxes
-                    && !matches!(look.shape, TitleShape::IntroTwoColours);
-            if stays {
+            if index < plan.layout.fixed_boxes {
                 fixed.push(painted(*colour));
             } else {
                 if self.motion.boxes == BoxMove::Bars {
@@ -613,7 +611,7 @@ impl MovingTitle {
                 .fold(f32::MAX, f32::min);
             self.frame_edge = Some((edge, thick));
         }
-        if let (Some(area), Some(logo)) = (&plan.layout.logo, &self.logo) {
+        if let (Some(area), Some(logo)) = (&plan.layout.logo, logo) {
             let mut paint = Paint::new(area.width.ceil() as u32 + 1, area.height.ceil() as u32 + 1);
             paint.picture_in(
                 logo,
@@ -637,11 +635,11 @@ impl MovingTitle {
         let (first_colour, second_colour) = word_colours(&title);
         let swept = self.motion.finish == Finish::Karaoke;
         let origin = |place: (f32, f32)| ((place.0 + left).round(), (place.1 + top).round());
-        let letter = |sprite, part, word| Letter {
+        let letter = |sprite, word| Letter {
             sprite,
             swept: None,
             place: 0.0,
-            part,
+            second_line: false,
             word,
         };
         let mut marks = Vec::new();
@@ -649,8 +647,7 @@ impl MovingTitle {
             for (words, place) in [(&quote_marks[0], places[0]), (&quote_marks[1], places[1])] {
                 let glyphs = glyphs_of(engine, words, origin(place), title.accent, true);
                 marks.extend(glyphs.iter().filter_map(|(glyph, _)| {
-                    letter_sprite(glyph, &title, pixels, 2.0)
-                        .map(|sprite| letter(sprite, Part::Mark, 0))
+                    letter_sprite(glyph, &title, pixels, 2.0).map(|sprite| letter(sprite, 0))
                 }));
             }
         }
@@ -679,14 +676,14 @@ impl MovingTitle {
                     .and_then(|(glyph, _)| letter_sprite(glyph, &title, pixels, reach));
                 first_letters.push(Letter {
                     swept,
-                    ..letter(sprite, Part::First, *word)
+                    ..letter(sprite, *word)
                 });
             }
         }
         let first_words = first.iter().map(|(_, word)| word + 1).max().unwrap_or(0);
         let mut stars = Vec::new();
         if let Some(row) = plan.layout.stars {
-            for index in 0..5 {
+            for index in 0..STARS {
                 let (middle, star_reach, colour) = star_at(&row, index, &title);
                 let side = (star_reach * 2.0).ceil() as u32 + 4;
                 let mut paint = Paint::new(side, side);
@@ -696,7 +693,7 @@ impl MovingTitle {
                     middle.0 + left - side as f32 / 2.0,
                     middle.1 + top - side as f32 / 2.0,
                 );
-                stars.push(letter(sprite, Part::Star, 0));
+                stars.push(letter(sprite, 0));
             }
         }
         let mut second_letters = Vec::new();
@@ -711,19 +708,16 @@ impl MovingTitle {
             );
             second_words = glyphs.iter().map(|(_, word)| word + 1).max().unwrap_or(0);
             second_letters.extend(glyphs.iter().filter_map(|(glyph, word)| {
-                letter_sprite(glyph, &title, pixels, reach)
-                    .map(|sprite| letter(sprite, Part::Second, first_words + word))
+                letter_sprite(glyph, &title, pixels, reach).map(|sprite| Letter {
+                    second_line: true,
+                    ..letter(sprite, first_words + word)
+                })
             }));
         }
         // A rating's stars come in before its words, as in the recording.
         let mut letters = marks;
-        if look.shape == TitleShape::Stars {
-            letters.extend(stars);
-            letters.extend(first_letters);
-        } else {
-            letters.extend(first_letters);
-            letters.extend(stars);
-        }
+        letters.extend(stars);
+        letters.extend(first_letters);
         letters.extend(second_letters);
         self.words = first_words + second_words;
         let middle = self.frame_size.0 as f32 / 2.0;
@@ -786,7 +780,7 @@ impl MovingTitle {
     fn drawn_with(&self, words: &str) -> StillPicture {
         let mut title = self.title.clone();
         title.text = words.to_owned();
-        draw_title_with_logo(&title, self.canvas, self.logo.as_ref()).picture
+        draw_title(&title, self.canvas).picture
     }
 
     fn one_word(&self, stage: Stage) -> StillPicture {
@@ -1053,7 +1047,7 @@ impl MovingTitle {
             {
                 // Each lot of words slides out from behind the line, away from it.
                 let reach = self.pixels * 1.3;
-                if letter.part == Part::Second {
+                if letter.second_line {
                     down = -pose.down * reach;
                     letter_clip = Some([f32::MIN, line, f32::MAX, f32::MAX]);
                 } else {
@@ -1181,10 +1175,10 @@ impl MovingTitle {
             let colour = if burst % 2 == 0 {
                 self.title.accent
             } else {
-                SPARK_COLOURS[(burst as usize / 2) % SPARK_COLOURS.len()]
+                SPARK_COLOUR
             };
             let fade = 1.0 - age;
-            let radius = reach * (1.0 - (1.0 - age).powi(3));
+            let radius = reach * ease_out(age);
             for index in 0..SPARKS {
                 let angle = index as f32 / SPARKS as f32 * std::f32::consts::TAU;
                 let x = centre_x + angle.cos() * radius;
@@ -1195,7 +1189,7 @@ impl MovingTitle {
                 }
             }
             if age < 0.8 {
-                self.ring(
+                ring(
                     frame,
                     (width, height),
                     (centre_x, centre_y),
@@ -1203,34 +1197,6 @@ impl MovingTitle {
                     colour,
                     fade * 0.8,
                 );
-            }
-        }
-    }
-
-    /// A thin circle of colour.
-    #[allow(clippy::unused_self)]
-    fn ring(
-        &self,
-        frame: &mut [u8],
-        (width, height): (usize, usize),
-        (x, y): (f32, f32),
-        radius: f32,
-        colour: Colour,
-        fade: f32,
-    ) {
-        let thick = 1.6;
-        let reach = radius + thick + 1.0;
-        let left = ((x - reach) as i32).max(0);
-        let right = ((x + reach) as i32).min(width as i32);
-        let top = ((y - reach) as i32).max(0);
-        let bottom = ((y + reach) as i32).min(height as i32);
-        for py in top..bottom {
-            for px in left..right {
-                let away = ((px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y) - radius).abs();
-                let amount = (thick + 0.5 - away).clamp(0.0, 1.0) * fade;
-                if amount > 0.0 {
-                    blend_pixel(frame, width, px as usize, py as usize, colour, amount);
-                }
             }
         }
     }

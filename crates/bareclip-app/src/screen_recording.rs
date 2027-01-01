@@ -25,10 +25,10 @@ use super::camera_recording::{
     microphone_choice,
 };
 use super::recording::{
-    COLUMN_GAP, GROUP_GAP, MicSource, PICTURE_WIDTH, Recorded, TIME_WIDTH, WIDE_BAR_WIDTH,
-    choice_heading, folder_box, in_column, local_time, meter_fill, pause_button, picture_spot,
-    place_bar, recording_name, shown_microphone, sound_switch, stop_button, time_label,
-    unused_path,
+    BAR_REDRAW, COLUMN_GAP, GROUP_GAP, METER_FALL, MicSource, PICTURE_WIDTH, Recorded, TIME_WIDTH,
+    WIDE_BAR_WIDTH, choice_heading, folder_box, in_column, local_time, meter_fill, pause_button,
+    picture_spot, place_bar, recording_name, shown_microphone, sound_switch, stop_button,
+    time_label, unused_path,
 };
 use super::*;
 use crate::{
@@ -43,7 +43,6 @@ const CHOICE_WIDTH: f32 = 196.0;
 /// How often the small picture of what will be recorded is redrawn, in seconds.
 const PREVIEW_EVERY: f64 = 0.2;
 const PREVIEW_WIDTH: u32 = 336;
-const COUNTDOWN_SECONDS: f64 = 3.0;
 /// How far in from the screen's edge the overlay sits.
 const OVERLAY_MARGIN: f32 = 24.0;
 /// How far down from the screen's top the overlay starts, below where full-screen windows keep
@@ -626,12 +625,8 @@ impl Editor {
         };
         // With a camera, everything opens paused and goes on together, so the files line up
         // however long each encoder takes to open.
-        let start = if with_camera {
-            ScreenRecording::start_paused
-        } else {
-            ScreenRecording::start
-        };
-        let recording = match start(&path, capture, sounds, settings) {
+        let recording = match ScreenRecording::start(&path, capture, sounds, settings, with_camera)
+        {
             Ok(recording) => recording,
             Err(error) => {
                 self.notice = Some(format!("The recording could not start. {error}"));
@@ -643,11 +638,12 @@ impl Editor {
         let mut camera_file = None;
         if let Some((source, mode)) = camera {
             let camera_path = unused_path(&folder, &recording_name("Camera", when, "mp4"));
-            match ScreenRecording::start_paused(
+            match ScreenRecording::start(
                 &camera_path,
                 Box::new(source),
                 Vec::new(),
                 camera_settings(mode, quality),
+                true,
             ) {
                 Ok(camera_recording) => {
                     camera_file = Some(LiveCameraFile {
@@ -675,7 +671,7 @@ impl Editor {
                 title: Some("Microphone".to_owned()),
                 language: None,
             };
-            match SoundRecording::start_paused(&microphone_path, queue, rate, label) {
+            match SoundRecording::start(&microphone_path, queue, rate, label, true) {
                 Ok(sound) => {
                     sound.set_muted(!microphone_on);
                     microphone_file = Some(LiveMicrophoneFile {
@@ -872,7 +868,7 @@ impl Editor {
             (&bar.microphone, &mut bar.microphone_level),
         ] {
             if let Some(Ok(source)) = source {
-                *level = (*level * 0.85).max(meter_fill(source.level.take()));
+                *level = (*level * METER_FALL).max(meter_fill(source.level.take()));
             }
         }
         // The camera's picture keeps coming while recording, for the overlay.
@@ -907,7 +903,7 @@ impl Editor {
         if self.screen_bar.is_none() {
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ctx.request_repaint_after(BAR_REDRAW);
         let now = ctx.input(|input| input.time);
         self.refresh_screen_bar(ctx, now);
         if let Some(ScreenBar {
@@ -1064,16 +1060,7 @@ impl Editor {
                         let spot = picture_spot(ui, palette);
                         match (&bar.capture, &bar.preview) {
                             (Ok(_), Some(texture)) => {
-                                let size = texture.size_vec2();
-                                let scale = (spot.width() / size.x).min(spot.height() / size.y);
-                                let shown =
-                                    egui::Rect::from_center_size(spot.center(), size * scale);
-                                ui.painter().image(
-                                    texture.id(),
-                                    shown,
-                                    egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
+                                let shown = draw_live_picture(ui.painter(), spot, texture, false);
                                 if let (Some(share), Some(picture)) = (camera_box, &camera_picture)
                                 {
                                     let inside = egui::Rect::from_min_size(
@@ -1081,7 +1068,7 @@ impl Editor {
                                         share.size() * shown.size(),
                                     );
                                     ui.painter().rect_filled(inside, 0.0, palette.stage);
-                                    draw_live_picture(ui.painter(), inside, picture);
+                                    draw_live_picture(ui.painter(), inside, picture, true);
                                 }
                             }
                             (Err(problem), _) => {
@@ -1144,141 +1131,133 @@ impl Editor {
                     let column = (width - COLUMN_GAP) / 2.0;
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = COLUMN_GAP;
-                        ui.allocate_ui_with_layout(
-                            vec2(column, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(column);
-                                components::settings_group(ui, palette, "Sound", |ui| {
-                                    if sound_switch(
-                                        ui,
-                                        palette,
-                                        ("PC sound", settings.screen_pc_sound),
-                                        bar.pc_sound.as_ref(),
-                                        bar.pc_level,
-                                    ) {
-                                        asked = Asked::PcSound(!settings.screen_pc_sound);
-                                    }
-                                    // Recording a window can take only its program's sound.
-                                    if bar.is_window() && settings.screen_pc_sound {
-                                        let only = settings.screen_app_sound_only;
-                                        let row = SwitchRow::new(
-                                            palette,
-                                            text::ONLY_THIS_APPS_SOUND,
-                                            only,
-                                        )
-                                        .compact();
-                                        if ui.add(row).clicked() {
-                                            asked = Asked::AppSoundOnly(!only);
-                                        }
-                                        if let Some(problem) = &bar.app_sound_problem {
-                                            components::settings_note(ui, palette, problem, None);
-                                        }
-                                    }
-                                    components::settings_divider(ui, palette);
-                                    if sound_switch(
-                                        ui,
-                                        palette,
-                                        ("Microphone", settings.screen_microphone),
-                                        bar.microphone.as_ref(),
-                                        bar.microphone_level,
-                                    ) {
-                                        asked = Asked::Microphone(!settings.screen_microphone);
-                                    }
-                                    // Shown even while it's off, so it can be picked before switching it on.
-                                    components::settings_wide_control(ui, |ui, width| {
-                                        if let Some(name) = microphone_choice(
-                                            ui,
-                                            palette,
-                                            &bar.microphones,
-                                            &shown_mic,
-                                            width,
-                                        ) {
-                                            asked = Asked::ChooseMicrophone(name);
-                                        }
-                                    });
-                                });
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            vec2(column, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(column);
-                                components::settings_group(ui, palette, "Options", |ui| {
-                                    let pointer = settings.screen_pointer;
+                        in_column(ui, column, |ui| {
+                            components::settings_group(ui, palette, "Sound", |ui| {
+                                if sound_switch(
+                                    ui,
+                                    palette,
+                                    ("PC sound", settings.screen_pc_sound),
+                                    bar.pc_sound.as_ref(),
+                                    bar.pc_level,
+                                ) {
+                                    asked = Asked::PcSound(!settings.screen_pc_sound);
+                                }
+                                // Recording a window can take only its program's sound.
+                                if bar.is_window() && settings.screen_pc_sound {
+                                    let only = settings.screen_app_sound_only;
                                     let row =
-                                        SwitchRow::new(palette, "Show the mouse pointer", pointer)
+                                        SwitchRow::new(palette, text::ONLY_THIS_APPS_SOUND, only)
                                             .compact();
                                     if ui.add(row).clicked() {
-                                        asked = Asked::Pointer(!pointer);
+                                        asked = Asked::AppSoundOnly(!only);
                                     }
-                                    components::settings_divider(ui, palette);
-                                    let row = SwitchRow::new(
-                                        palette,
-                                        "Count down from 3",
-                                        settings.countdown,
-                                    )
-                                    .compact();
-                                    if ui.add(row).clicked() {
-                                        asked = Asked::Countdown(!settings.countdown);
+                                    if let Some(problem) = &bar.app_sound_problem {
+                                        components::settings_note(ui, palette, problem, None);
                                     }
-                                    components::settings_divider(ui, palette);
-                                    components::compact_settings_row(
+                                }
+                                components::settings_divider(ui, palette);
+                                if sound_switch(
+                                    ui,
+                                    palette,
+                                    ("Microphone", settings.screen_microphone),
+                                    bar.microphone.as_ref(),
+                                    bar.microphone_level,
+                                ) {
+                                    asked = Asked::Microphone(!settings.screen_microphone);
+                                }
+                                // Shown even while it's off, so it can be picked before switching it on.
+                                components::settings_wide_control(ui, |ui, width| {
+                                    if let Some(name) = microphone_choice(
                                         ui,
                                         palette,
-                                        "Frame rate",
-                                        FRAME_RATE_WIDTH * 2.0 + CONTROL_SPACING,
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
-                                            for rate in [30, 60] {
-                                                let chosen = settings.screen_frame_rate == rate;
-                                                let label = format!("{rate} fps");
-                                                let button =
-                                                    ActionButton::new(palette, Kind::Ghost, &label)
-                                                        .small()
-                                                        .width(FRAME_RATE_WIDTH)
-                                                        .selected(chosen);
-                                                if ui.add(button).clicked() && !chosen {
-                                                    asked = Asked::FrameRate(rate);
-                                                }
-                                            }
-                                        },
-                                    );
-                                    components::settings_divider(ui, palette);
-                                    components::compact_settings_row(
-                                        ui,
-                                        palette,
-                                        "Size",
-                                        CHOICE_WIDTH,
-                                        |ui| {
-                                            if let Some(size) = size_menu(
-                                                ui,
-                                                palette,
-                                                (size_shown, source_size),
-                                                CHOICE_WIDTH,
-                                            ) {
-                                                asked = Asked::Size(size);
-                                            }
-                                        },
-                                    );
-                                    components::settings_divider(ui, palette);
-                                    components::compact_settings_row(
-                                        ui,
-                                        palette,
-                                        "Quality",
-                                        CHOICE_WIDTH,
-                                        |ui| {
-                                            if let Some(quality) =
-                                                quality_menu(ui, palette, bar.quality, CHOICE_WIDTH)
-                                            {
-                                                asked = Asked::Quality(quality);
-                                            }
-                                        },
-                                    );
+                                        &bar.microphones,
+                                        &shown_mic,
+                                        width,
+                                    ) {
+                                        asked = Asked::ChooseMicrophone(name);
+                                    }
                                 });
-                            },
-                        );
+                            });
+                        });
+                        in_column(ui, column, |ui| {
+                            components::settings_group(ui, palette, "Options", |ui| {
+                                let pointer = settings.screen_pointer;
+                                let row =
+                                    SwitchRow::new(palette, "Show the mouse pointer", pointer)
+                                        .compact();
+                                if ui.add(row).clicked() {
+                                    asked = Asked::Pointer(!pointer);
+                                }
+                                components::settings_divider(ui, palette);
+                                let row = SwitchRow::new(
+                                    palette,
+                                    "Count down from 3",
+                                    settings.countdown,
+                                )
+                                .compact();
+                                if ui.add(row).clicked() {
+                                    asked = Asked::Countdown(!settings.countdown);
+                                }
+                                components::settings_divider(ui, palette);
+                                components::compact_settings_row(
+                                    ui,
+                                    palette,
+                                    "Frame rate",
+                                    FRAME_RATE_WIDTH * 2.0 + CONTROL_SPACING,
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
+                                        for rate in [30, 60] {
+                                            let chosen = settings.screen_frame_rate == rate;
+                                            let label = format!("{rate} fps");
+                                            let button =
+                                                ActionButton::new(palette, Kind::Ghost, &label)
+                                                    .small()
+                                                    .width(FRAME_RATE_WIDTH)
+                                                    .selected(chosen);
+                                            if ui.add(button).clicked() && !chosen {
+                                                asked = Asked::FrameRate(rate);
+                                            }
+                                        }
+                                    },
+                                );
+                                components::settings_divider(ui, palette);
+                                components::compact_settings_row(
+                                    ui,
+                                    palette,
+                                    "Size",
+                                    CHOICE_WIDTH,
+                                    |ui| {
+                                        if let Some(size) = size_menu(
+                                            ui,
+                                            palette,
+                                            "Size",
+                                            (size_shown, Some(source_size)),
+                                            CHOICE_WIDTH,
+                                        ) {
+                                            asked = Asked::Size(size);
+                                        }
+                                    },
+                                );
+                                components::settings_divider(ui, palette);
+                                components::compact_settings_row(
+                                    ui,
+                                    palette,
+                                    "Quality",
+                                    CHOICE_WIDTH,
+                                    |ui| {
+                                        if let Some(quality) = quality_menu(
+                                            ui,
+                                            palette,
+                                            "Quality",
+                                            bar.quality,
+                                            CHOICE_WIDTH,
+                                        ) {
+                                            asked = Asked::Quality(quality);
+                                        }
+                                    },
+                                );
+                            });
+                        });
                     });
                     ui.add_space(16.0);
                     components::dialog_buttons(ui, |ui| {
@@ -1314,15 +1293,10 @@ impl Editor {
         {
             asked = Asked::Cancel;
         }
-        let save = |editor: &mut Self| editor.save_settings();
         match asked {
             Asked::Nothing => {}
             Asked::Record => {
-                let wait = if self.settings.countdown {
-                    COUNTDOWN_SECONDS
-                } else {
-                    0.0
-                };
+                let wait = self.countdown_seconds();
                 if let Some(bar) = &mut self.screen_bar {
                     bar.stage = ScreenStage::Counting(now + wait);
                 }
@@ -1337,12 +1311,12 @@ impl Editor {
             Asked::PcSound(on) => {
                 self.settings.screen_pc_sound = on;
                 self.reopen_screen_sound();
-                save(self);
+                self.save_settings();
             }
             Asked::AppSoundOnly(on) => {
                 self.settings.screen_app_sound_only = on;
                 self.reopen_screen_sound();
-                save(self);
+                self.save_settings();
             }
             Asked::Microphone(on) => {
                 self.settings.screen_microphone = on;
@@ -1350,13 +1324,13 @@ impl Editor {
                 if let Some(bar) = &mut self.screen_bar {
                     bar.microphone = on.then(|| open(bar.chosen_microphone.as_deref()));
                 }
-                save(self);
+                self.save_settings();
             }
             Asked::ChooseMicrophone(name) => self.choose_screen_microphone(name),
             Asked::Camera(choice) => self.camera_asked(choice),
             Asked::FrameRate(rate) => {
                 self.settings.screen_frame_rate = rate;
-                save(self);
+                self.save_settings();
             }
             // Both last for this recording only. Settings keep the defaults.
             Asked::Size(size) => {
@@ -1371,14 +1345,14 @@ impl Editor {
             }
             Asked::Pointer(on) => {
                 self.settings.screen_pointer = on;
-                save(self);
+                self.save_settings();
                 if let Some(source) = self.screen_bar.as_ref().and_then(|bar| bar.chosen) {
                     self.choose_source(source);
                 }
             }
             Asked::Countdown(on) => {
                 self.settings.countdown = on;
-                save(self);
+                self.save_settings();
             }
             Asked::MicrophoneMuted(muted) => {
                 self.with_live_screen(|live| live.set_microphone_muted(muted));
@@ -1455,7 +1429,7 @@ impl Editor {
                 egui::WidgetInfo::labeled(egui::Role::Image, true, "The camera's picture")
             });
             ui.painter().rect_filled(spot, 4.0, palette.stage);
-            draw_live_picture(ui.painter(), spot, picture);
+            draw_live_picture(ui.painter(), spot, picture, true);
         }
 
         /// What was lost, under the overlay's controls, folded or not.
@@ -1580,24 +1554,25 @@ impl Editor {
 }
 
 /// A menu of the sizes something of `source`'s size can be recorded at: its own, and each
-/// named size smaller than it. Gives the one picked.
+/// named size smaller than it, or every size if `source` isn't known. Gives the one picked.
 pub(super) fn size_menu(
     ui: &mut egui::Ui,
     palette: &Palette,
-    (shown, source): (RecordingSize, (u32, u32)),
+    label: &str,
+    (shown, source): (RecordingSize, Option<(u32, u32)>),
     width: f32,
 ) -> Option<RecordingSize> {
-    let current = text::recording_size_name(shown, Some(source));
-    let name = format!("Size: {current}");
+    let current = text::recording_size_name(shown, source);
+    let name = format!("{label}: {current}");
     let button = ui.add(components::Dropdown::new(palette, &name, &current, width));
     let menu_width = components::menu_width(&button);
     let mut picked = None;
     egui::Popup::menu(&button).show(|ui| {
         for size in RecordingSize::ALL
             .into_iter()
-            .filter(|size| size.fits(source))
+            .filter(|size| source.is_none_or(|source| size.fits(source)))
         {
-            let label = text::recording_size_name(size, Some(source));
+            let label = text::recording_size_name(size, source);
             let item = MenuItem::choice(palette, &label, size == shown).width(menu_width);
             if ui.add(item).clicked() {
                 picked = Some(size);
@@ -1611,11 +1586,12 @@ pub(super) fn size_menu(
 pub(super) fn quality_menu(
     ui: &mut egui::Ui,
     palette: &Palette,
+    label: &str,
     shown: RecordingQuality,
     width: f32,
 ) -> Option<RecordingQuality> {
     let current = text::quality_name(shown.into());
-    let name = format!("Quality: {current}");
+    let name = format!("{label}: {current}");
     let button = ui.add(components::Dropdown::new(palette, &name, current, width));
     let menu_width = components::menu_width(&button);
     let mut picked = None;
@@ -1641,7 +1617,6 @@ mod tests {
             width: 640,
             height: 360,
             bgra: [10, 20, 30, 255].repeat(640 * 360),
-            shown_at: 0,
         };
         let small = shrunk(&picture, 320);
         assert_eq!(small.size, [320, 180]);
@@ -1654,7 +1629,6 @@ mod tests {
             width: 100,
             height: 50,
             bgra: [0, 0, 0, 255].repeat(100 * 50),
-            shown_at: 0,
         };
         assert_eq!(shrunk(&picture, 320).size, [100, 50]);
     }

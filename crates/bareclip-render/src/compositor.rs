@@ -20,7 +20,7 @@ use crate::{
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// What the window's renderer takes for a picture it didn't make itself.
 const DISPLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const LAYER_UNIFORM_SIZE: u64 = 768;
+const LAYER_UNIFORM_SIZE: u64 = 752;
 const JOIN_UNIFORM_SIZE: u64 = 16;
 const BLUR_UNIFORM_SIZE: u64 = 32;
 const BLACK: wgpu::Color = wgpu::Color {
@@ -62,7 +62,6 @@ struct LayerSlot {
     /// Which image this holds, if it holds one. An image never changes, so it only goes to the GPU
     /// once, and a large one can stay on screen without being sent again for every frame.
     still: Option<u64>,
-    holds_still: bool,
     y: wgpu::Texture,
     u: wgpu::Texture,
     v: wgpu::Texture,
@@ -71,8 +70,8 @@ struct LayerSlot {
     bind_group: wgpu::BindGroup,
     /// Where its blurred copy is made, kept for the next frame of the same size.
     blur: Option<BlurSet>,
-    /// What this frame needs blurred, if anything.
-    blur_plan: Option<BlurPlan>,
+    /// Whether that copy also goes behind the picture this frame, for Blur fill.
+    fills: bool,
 }
 
 /// How a layer's blurred copy is made this frame.
@@ -195,6 +194,22 @@ impl OutputPlane {
             readback,
             row_bytes,
         }
+    }
+
+    /// Copies the plane to where it can be read from memory.
+    fn copy_back(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.row_bytes),
+                    rows_per_image: None,
+                },
+            },
+            self.texture.size(),
+        );
     }
 }
 
@@ -330,6 +345,11 @@ fn binding(
     }
 }
 
+const UNIFORM_BINDING: wgpu::BindingType = wgpu::BindingType::Buffer {
+    ty: wgpu::BufferBindingType::Uniform,
+    has_dynamic_offset: false,
+    min_binding_size: None,
+};
 const TEXTURE_BINDING: wgpu::BindingType = wgpu::BindingType::Texture {
     sample_type: wgpu::TextureSampleType::Float { filterable: true },
     view_dimension: wgpu::TextureViewDimension::D2,
@@ -337,6 +357,35 @@ const TEXTURE_BINDING: wgpu::BindingType = wgpu::BindingType::Texture {
 };
 const SAMPLER_BINDING: wgpu::BindingType =
     wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+
+/// Somewhere to draw with the canvas's precision, which a later pass can read.
+fn canvas_texture(device: &wgpu::Device, label: &str, size: (u32, u32)) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: CANVAS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
 
 /// A pipeline drawing one four-cornered strip to a target of this format.
 fn strip_pipeline(
@@ -402,6 +451,17 @@ fn begin_pass<'a>(
     })
 }
 
+/// Draws one four-cornered strip with what `group` holds.
+fn draw_strip(
+    pass: &mut wgpu::RenderPass,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+) {
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..4, 0..1);
+}
+
 /// Copies a plane into memory without the padding the GPU insists on.
 fn copy_rows(mapped: &[u8], row_bytes: usize, used_bytes: usize, into: &mut Vec<u8>) {
     into.clear();
@@ -453,15 +513,7 @@ impl Compositor {
         let layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("layer"),
             entries: &[
-                binding(
-                    0,
-                    wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
+                binding(0, wgpu::ShaderStages::VERTEX_FRAGMENT, UNIFORM_BINDING),
                 binding(1, fragment, TEXTURE_BINDING),
                 binding(2, fragment, TEXTURE_BINDING),
                 binding(3, fragment, TEXTURE_BINDING),
@@ -480,15 +532,7 @@ impl Compositor {
         let join_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("join"),
             entries: &[
-                binding(
-                    0,
-                    fragment,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
+                binding(0, fragment, UNIFORM_BINDING),
                 binding(1, fragment, TEXTURE_BINDING),
                 binding(2, fragment, TEXTURE_BINDING),
                 binding(3, fragment, SAMPLER_BINDING),
@@ -534,15 +578,7 @@ impl Compositor {
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blur"),
             entries: &[
-                binding(
-                    0,
-                    fragment,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
+                binding(0, fragment, UNIFORM_BINDING),
                 binding(1, fragment, TEXTURE_BINDING),
                 binding(2, fragment, SAMPLER_BINDING),
             ],
@@ -567,22 +603,7 @@ impl Compositor {
             CANVAS_FORMAT,
             Some(wgpu::BlendState::ALPHA_BLENDING),
         );
-        let no_blur = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("no blur"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: CANVAS_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let no_blur = canvas_texture(&device, "no blur", (1, 1));
         let brightness_pipeline = strip_pipeline(
             &device,
             &output_layout,
@@ -615,21 +636,7 @@ impl Compositor {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let canvas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("canvas"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: CANVAS_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let canvas_view = canvas.create_view(&Default::default());
+        let canvas_view = canvas_texture(&device, "canvas", (width, height));
         let output_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("output"),
             layout: &output_layout,
@@ -726,18 +733,12 @@ impl Compositor {
             plane(chroma, others),
             plane(chroma, others),
         );
-        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("layer"),
-            size: LAYER_UNIFORM_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform = uniform_buffer(&self.device, "layer", LAYER_UNIFORM_SIZE);
         let views = [&y, &u, &v].map(|texture| texture.create_view(&Default::default()));
         let bind_group = self.layer_group(&uniform, &views, &self.no_blur);
         LayerSlot {
             size,
             still: None,
-            holds_still,
             y,
             u,
             v,
@@ -745,7 +746,7 @@ impl Compositor {
             uniform,
             bind_group,
             blur: None,
-            blur_plan: None,
+            fills: false,
         }
     }
 
@@ -789,33 +790,10 @@ impl Compositor {
 
     /// Somewhere to make a blurred copy of this size.
     fn new_blur_set(&self, size: (u32, u32)) -> BlurSet {
-        let target = || {
-            self.device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("blur"),
-                    size: wgpu::Extent3d {
-                        width: size.0,
-                        height: size.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: CANVAS_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
+        let target = || canvas_texture(&self.device, "blur", size);
         let (copy, across, done) = (target(), target(), target());
         let pass = |reads: &wgpu::TextureView| {
-            let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("blur"),
-                size: BLUR_UNIFORM_SIZE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let uniform = uniform_buffer(&self.device, "blur", BLUR_UNIFORM_SIZE);
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("blur"),
                 layout: &self.blur_layout,
@@ -860,7 +838,7 @@ impl Compositor {
             slot.bind_group = group;
             slot.blur = set;
         }
-        self.slots[index].blur_plan = plan;
+        self.slots[index].fills = plan.is_some_and(|plan| plan.fill.is_some());
         let (Some(plan), Some(set)) = (plan, &self.slots[index].blur) else {
             return;
         };
@@ -891,23 +869,23 @@ impl Compositor {
     /// blurred across, then down.
     fn make_blurs(&self, encoder: &mut wgpu::CommandEncoder, layers: usize) {
         for slot in &self.slots[..layers] {
-            let (Some(_), Some(set)) = (slot.blur_plan, &slot.blur) else {
+            let Some(set) = &slot.blur else {
                 continue;
             };
             let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-            {
-                let mut pass = begin_pass(encoder, &set.copy, clear);
-                pass.set_pipeline(&self.source_pipeline);
-                pass.set_bind_group(0, &slot.bind_group, &[]);
-                pass.draw(0..4, 0..1);
-            }
+            draw_strip(
+                &mut begin_pass(encoder, &set.copy, clear),
+                &self.source_pipeline,
+                &slot.bind_group,
+            );
             for (target, (_, group)) in
                 [(&set.across, &set.across_pass), (&set.done, &set.down_pass)]
             {
-                let mut pass = begin_pass(encoder, target, clear);
-                pass.set_pipeline(&self.blur_pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..4, 0..1);
+                draw_strip(
+                    &mut begin_pass(encoder, target, clear),
+                    &self.blur_pipeline,
+                    group,
+                );
             }
         }
     }
@@ -918,7 +896,8 @@ impl Compositor {
         if index == self.slots.len() {
             let slot = self.new_slot(size, holds_still);
             self.slots.push(slot);
-        } else if self.slots[index].size != size || self.slots[index].holds_still != holds_still {
+        } else if self.slots[index].size != size || self.slots[index].still.is_some() != holds_still
+        {
             self.slots[index] = self.new_slot(size, holds_still);
         }
 
@@ -1032,7 +1011,6 @@ impl Compositor {
             effects.length,
             if effects.on == 0 { 0.0 } else { 1.0 },
         ]);
-        uniform.extend([size.0 as f32, size.1 as f32, rect.width, rect.height]);
         uniform.extend([f32::from_bits(effects.on), 0.0, 0.0, 0.0]);
         uniform.extend(effects.settings.iter().flatten());
         debug_assert_eq!(uniform.len() * 4, LAYER_UNIFORM_SIZE as usize);
@@ -1078,15 +1056,14 @@ impl Compositor {
         }
         for (pass, (_, join)) in joins.iter().enumerate() {
             let values: [f32; 4] = [
-                0.0,
+                f32::from_bits(join.kind.code()),
                 join.progress,
                 self.size.0 as f32 / self.size.1.max(1) as f32,
                 0.0,
             ];
-            let mut bytes: [u8; 16] = bytemuck::cast(values);
-            bytes[..4].copy_from_slice(&join.kind.code().to_ne_bytes());
             if let Some(sides) = &self.join_sides {
-                self.queue.write_buffer(&sides.passes[pass].0, 0, &bytes);
+                self.queue
+                    .write_buffer(&sides.passes[pass].0, 0, bytemuck::cast_slice(&values));
             }
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -1131,15 +1108,12 @@ impl Compositor {
         let mut pass = begin_pass(encoder, &self.canvas_view, load);
         for slot in &self.slots[layers] {
             // Blur fill goes behind the picture, over the whole canvas.
-            if let (Some(BlurPlan { fill: Some(_), .. }), Some(set)) = (slot.blur_plan, &slot.blur)
+            if slot.fills
+                && let Some(set) = &slot.blur
             {
-                pass.set_pipeline(&self.fill_pipeline);
-                pass.set_bind_group(0, &set.fill_pass.1, &[]);
-                pass.draw(0..4, 0..1);
+                draw_strip(&mut pass, &self.fill_pipeline, &set.fill_pass.1);
             }
-            pass.set_pipeline(&self.layer_pipeline);
-            pass.set_bind_group(0, &slot.bind_group, &[]);
-            pass.draw(0..4, 0..1);
+            draw_strip(&mut pass, &self.layer_pipeline, &slot.bind_group);
         }
     }
 
@@ -1157,9 +1131,11 @@ impl Compositor {
         };
         for (view, slot) in [(&sides.going, going), (&sides.coming, coming)] {
             let mut side = begin_pass(encoder, view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
-            side.set_pipeline(&self.layer_pipeline);
-            side.set_bind_group(0, &self.slots[slot].bind_group, &[]);
-            side.draw(0..4, 0..1);
+            draw_strip(
+                &mut side,
+                &self.layer_pipeline,
+                &self.slots[slot].bind_group,
+            );
         }
         let load = if std::mem::take(first_on_canvas) {
             wgpu::LoadOp::Clear(self.background)
@@ -1167,33 +1143,13 @@ impl Compositor {
             wgpu::LoadOp::Load
         };
         let mut canvas = begin_pass(encoder, &self.canvas_view, load);
-        canvas.set_pipeline(&self.join_pipeline);
-        canvas.set_bind_group(0, &sides.passes[pass].1, &[]);
-        canvas.draw(0..4, 0..1);
+        draw_strip(&mut canvas, &self.join_pipeline, &sides.passes[pass].1);
     }
 
     /// Makes sure there is somewhere to draw this many transitions at once.
     fn prepare_joins(&mut self, count: usize) {
         if self.join_sides.is_none() {
-            let canvas = || {
-                self.device
-                    .create_texture(&wgpu::TextureDescriptor {
-                        label: Some("join side"),
-                        size: wgpu::Extent3d {
-                            width: self.size.0,
-                            height: self.size.1,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: CANVAS_FORMAT,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    })
-                    .create_view(&Default::default())
-            };
+            let canvas = || canvas_texture(&self.device, "join side", self.size);
             self.join_sides = Some(JoinSides {
                 going: canvas(),
                 coming: canvas(),
@@ -1204,12 +1160,7 @@ impl Compositor {
             return;
         };
         while sides.passes.len() < count {
-            let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("join"),
-                size: JOIN_UNIFORM_SIZE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let uniform = uniform_buffer(&self.device, "join", JOIN_UNIFORM_SIZE);
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("join"),
                 layout: &self.join_layout,
@@ -1240,24 +1191,11 @@ impl Compositor {
     pub fn draw_for_display(&mut self, layers: &[Layer]) -> Result<(), RenderError> {
         self.draw(layers)?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("display"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.display.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.display_pipeline);
-            pass.set_bind_group(0, &self.output_bind_group, &[]);
-            pass.draw(0..4, 0..1);
-        }
+        draw_strip(
+            &mut begin_pass(&mut encoder, &self.display.view, wgpu::LoadOp::Clear(BLACK)),
+            &self.display_pipeline,
+            &self.output_bind_group,
+        );
         self.queue.submit([encoder.finish()]);
         self.check_for_problem()
     }
@@ -1272,35 +1210,12 @@ impl Compositor {
         self.size
     }
 
-    /// Brings back what `draw_for_display` drew as RGBA, so tests can see what the window shows.
+    /// Brings back what `draw_for_display` drew as RGBA, for small pictures the window keeps.
     pub fn read_display(&mut self) -> Result<Vec<u8>, RenderError> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            self.display.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.display.readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.display.row_bytes),
-                    rows_per_image: None,
-                },
-            },
-            self.display.texture.size(),
-        );
+        self.display.copy_back(&mut encoder);
         self.queue.submit([encoder.finish()]);
-        let mapped = Arc::new(Mutex::new(None));
-        let noted = mapped.clone();
-        self.display
-            .readback
-            .map_async(wgpu::MapMode::Read, .., move |result| {
-                if let (Err(error), Ok(mut found)) = (result, noted.lock()) {
-                    *found = Some(error.to_string());
-                }
-            });
-        self.wait()?;
-        if let Some(problem) = mapped.lock().ok().and_then(|mut found| found.take()) {
-            return Err(RenderError::Gpu(problem));
-        }
+        self.map(&[&self.display])?;
         let mut pixels = Vec::new();
         {
             let data = self
@@ -1327,6 +1242,26 @@ impl Compositor {
         self.check_for_problem()
     }
 
+    /// Makes planes that were copied back readable, once the GPU is done with them.
+    fn map(&self, planes: &[&OutputPlane]) -> Result<(), RenderError> {
+        let problem = Arc::new(Mutex::new(None));
+        for plane in planes {
+            let noted = problem.clone();
+            plane
+                .readback
+                .map_async(wgpu::MapMode::Read, .., move |result| {
+                    if let (Err(error), Ok(mut found)) = (result, noted.lock()) {
+                        *found = Some(error.to_string());
+                    }
+                });
+        }
+        self.wait()?;
+        match problem.lock().ok().and_then(|mut found| found.take()) {
+            Some(problem) => Err(RenderError::Gpu(problem)),
+            None => Ok(()),
+        }
+    }
+
     /// Brings the drawn canvas back as a picture ready to encode.
     pub fn read(&mut self) -> Result<Yuv420<'_>, RenderError> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -1334,54 +1269,15 @@ impl Compositor {
             (&self.brightness_pipeline, &self.brightness),
             (&self.colour_pipeline, &self.colour),
         ] {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("output"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &plane.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.output_bind_group, &[]);
-            pass.draw(0..4, 0..1);
-        }
-        for plane in [&self.brightness, &self.colour] {
-            encoder.copy_texture_to_buffer(
-                plane.texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &plane.readback,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(plane.row_bytes),
-                        rows_per_image: None,
-                    },
-                },
-                plane.texture.size(),
+            draw_strip(
+                &mut begin_pass(&mut encoder, &plane.view, wgpu::LoadOp::Clear(BLACK)),
+                pipeline,
+                &self.output_bind_group,
             );
+            plane.copy_back(&mut encoder);
         }
         self.queue.submit([encoder.finish()]);
-
-        let mapped = Arc::new(Mutex::new(Vec::new()));
-        for plane in [&self.brightness, &self.colour] {
-            let mapped = mapped.clone();
-            plane
-                .readback
-                .map_async(wgpu::MapMode::Read, .., move |result| {
-                    if let (Err(error), Ok(mut found)) = (result, mapped.lock()) {
-                        found.push(error.to_string());
-                    }
-                });
-        }
-        self.wait()?;
-        if let Some(problem) = mapped.lock().ok().and_then(|mut found| found.pop()) {
-            return Err(RenderError::Gpu(problem));
-        }
+        self.map(&[&self.brightness, &self.colour])?;
 
         let (width, height) = self.size;
         {

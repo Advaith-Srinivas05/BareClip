@@ -70,16 +70,21 @@ impl DecodedPicture {
     }
 
     pub fn view(&self) -> Yuv420<'_> {
-        Yuv420 {
-            width: self.frame.width(),
-            height: self.frame.height(),
-            y: self.frame.data(0),
-            y_stride: self.frame.stride(0),
-            u: self.frame.data(1),
-            v: self.frame.data(2),
-            uv_stride: self.frame.stride(1),
-            color: self.color,
-        }
+        view_of(&self.frame, self.color)
+    }
+}
+
+/// A frame in the usual 4:2:0 layout, whose colours are stored as `color` says.
+pub(crate) fn view_of(frame: &frame::Video, color: ColorFormat) -> Yuv420<'_> {
+    Yuv420 {
+        width: frame.width(),
+        height: frame.height(),
+        y: frame.data(0),
+        y_stride: frame.stride(0),
+        u: frame.data(1),
+        v: frame.data(2),
+        uv_stride: frame.stride(1),
+        color,
     }
 }
 
@@ -273,8 +278,6 @@ pub struct VideoSettings {
     pub height: u32,
     /// Frames per second, as a fraction such as 60000 / 1001.
     pub frame_rate: (i32, i32),
-    /// For encoders that aim at a bit rate rather than a quality.
-    pub bit_rate: usize,
     pub sound_tracks: Vec<SoundLabel>,
     pub quality: Quality,
     pub format: VideoFormat,
@@ -353,15 +356,6 @@ impl Quality {
             Self::MatchSource => "72",
             Self::Balanced => "104",
             Self::Smaller => "144",
-        }
-    }
-
-    /// How much of the source's bit rate to use, on encoders with no quality number.
-    pub fn share_of_bit_rate(self) -> f64 {
-        match self {
-            Self::MatchSource => 1.0,
-            Self::Balanced => 0.66,
-            Self::Smaller => 0.4,
         }
     }
 }
@@ -493,11 +487,7 @@ fn open_video_encoder(
     });
     // MP4 keeps the decoder's settings in its header rather than in the stream.
     video.set_flags(codec::Flags::GLOBAL_HEADER);
-    let options = quality_options(name, settings);
-    if options.iter().next().is_none() {
-        video.set_bit_rate(settings.bit_rate);
-    }
-    let opened = OpenEncoder::open(video, name, options)?;
+    let opened = OpenEncoder::open(video, name, quality_options(name, settings))?;
     Ok((opened, pixel))
 }
 
@@ -661,7 +651,31 @@ fn copy_plane(
     }
 }
 
-/// Writes a new H.264 video in MP4, picture by picture and sound by sound. Nothing appears at
+/// The encoders to try for a kind of file, in order.
+fn encoders_for(format: VideoFormat) -> Result<Vec<&'static str>, ffmpeg::Error> {
+    match format {
+        VideoFormat::H264 => Ok(usable(H264_ENCODERS)),
+        VideoFormat::Av1 => Ok(usable(AV1_ENCODERS)),
+        VideoFormat::Gif => Err(ffmpeg::Error::EncoderNotFound),
+    }
+}
+
+/// A plane's rows, `row_bytes` long each, without the padding FFmpeg leaves after them.
+pub(crate) fn packed_rows(
+    frame: &frame::Video,
+    plane: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Vec<u8> {
+    let (data, stride) = (frame.data(plane), frame.stride(plane));
+    let mut packed = Vec::with_capacity(row_bytes * rows);
+    for row in 0..rows {
+        packed.extend_from_slice(&data[row * stride..][..row_bytes]);
+    }
+    packed
+}
+
+/// Writes a new video in MP4, picture by picture and sound by sound. Nothing appears at
 /// the real path until it is finished, and giving up leaves nothing behind.
 pub struct VideoWriter {
     output: Option<format::context::Output>,
@@ -684,12 +698,7 @@ pub struct VideoWriter {
 
 impl VideoWriter {
     pub fn create(path: &Path, settings: &VideoSettings) -> Result<Self, MediaError> {
-        let encoders = match settings.format {
-            VideoFormat::H264 => usable(H264_ENCODERS),
-            VideoFormat::Av1 => usable(AV1_ENCODERS),
-            VideoFormat::Gif => return Err(ffmpeg::Error::EncoderNotFound.into()),
-        };
-        Self::create_with_any_of(path, settings, &encoders)
+        Self::open(path, settings, &encoders_for(settings.format)?, false)
     }
 
     /// Writes with the first of these encoders that works here.
@@ -705,12 +714,7 @@ impl VideoWriter {
     /// straight to `path` as an MP4 in pieces of about a second, so a crash keeps everything up to
     /// about the last second, and a failure part way leaves what was written.
     pub fn create_growing(path: &Path, settings: &VideoSettings) -> Result<Self, MediaError> {
-        let encoders = match settings.format {
-            VideoFormat::H264 => usable(H264_ENCODERS),
-            VideoFormat::Av1 => usable(AV1_ENCODERS),
-            VideoFormat::Gif => return Err(ffmpeg::Error::EncoderNotFound.into()),
-        };
-        Self::open(path, settings, &encoders, true)
+        Self::open(path, settings, &encoders_for(settings.format)?, true)
     }
 
     fn open(
@@ -1051,7 +1055,6 @@ mod tests {
             width: size.0,
             height: size.1,
             frame_rate: (rate, 1),
-            bit_rate: 1_000_000,
             sound_tracks: Vec::new(),
             quality,
             format: VideoFormat::H264,

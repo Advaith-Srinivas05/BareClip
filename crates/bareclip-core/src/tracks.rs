@@ -102,14 +102,10 @@ pub struct Tracks {
 }
 
 impl Tracks {
-    /// Puts saved picture rows back. Clips of a video `media` doesn't recognise are left out.
-    pub fn restore(saved: &[Vec<SavedClip>], media: impl Fn(u64) -> Option<MediaId>) -> Self {
-        Self::restore_with_sound(saved, &[], &[], media)
-    }
-
-    /// Puts saved rows back, picture rows and then sound rows. `muted_rows` says which rows an
-    /// older file muted as a whole, and their clips come back muted, so they stay silent.
-    pub fn restore_with_sound(
+    /// Puts saved rows back, picture rows and then sound rows. Clips of a video `media` doesn't
+    /// recognise are left out. `muted_rows` says which rows an older file muted as a whole, and
+    /// their clips come back muted, so they stay silent.
+    pub fn restore(
         pictures: &[Vec<SavedClip>],
         sounds: &[Vec<SavedClip>],
         muted_rows: &[bool],
@@ -122,24 +118,20 @@ impl Tracks {
             .map(|(row, track)| {
                 let row_muted = muted_rows.get(row).copied().unwrap_or(false);
                 Timeline::restore(track.iter().filter_map(|clip| {
-                    let media = media(clip.media)?;
-                    Some((
-                        media,
-                        Clip {
-                            id: ClipId(0),
-                            media,
-                            start: Ticks(clip.start),
-                            source: clip.source(),
-                            placement: clip.placement,
-                            sound: ClipSound {
-                                muted: clip.sound.muted || row_muted,
-                                ..clip.sound
-                            },
-                            speed: clip.speed,
-                            look: clip.look,
-                            transition: clip.transition,
+                    Some(Clip {
+                        id: ClipId(0),
+                        media: media(clip.media)?,
+                        start: Ticks(clip.start),
+                        source: clip.source(),
+                        placement: clip.placement,
+                        sound: ClipSound {
+                            muted: clip.sound.muted || row_muted,
+                            ..clip.sound
                         },
-                    ))
+                        speed: clip.speed,
+                        look: clip.look,
+                        transition: clip.transition,
+                    })
                 }))
             })
             .collect();
@@ -176,14 +168,7 @@ impl Tracks {
 
     /// Where a drop on this target really lands for a clip of this media.
     pub fn target_for(&self, target: TrackTarget, media: MediaId, sound_only: bool) -> TrackTarget {
-        let kind = if sound_only {
-            RowKind::Sound
-        } else if media.is_title() {
-            RowKind::Text
-        } else {
-            RowKind::Picture
-        };
-        self.fitted_target(target, kind)
+        self.fitted_target(target, Self::kind_of(media, sound_only))
     }
 
     /// Whether a row only holds titles.
@@ -247,13 +232,7 @@ impl Tracks {
 
     /// The highest clip at a moment, which is the one on screen.
     pub fn topmost_at(&self, time: Ticks) -> Option<Clip> {
-        self.picture_tracks().iter().find_map(|track| {
-            track
-                .clips()
-                .iter()
-                .find(|clip| time >= clip.start && time < clip.end())
-                .copied()
-        })
+        playing_at(self.picture_tracks(), time)
     }
 
     /// The clip a split at this moment applies to: the selected one if the moment falls
@@ -263,18 +242,7 @@ impl Tracks {
             .and_then(|id| self.clip(id))
             .filter(|clip| time >= clip.start && time < clip.end())
             .or_else(|| self.topmost_at(time))
-            .or_else(|| self.heard_only_at(time))
-    }
-
-    /// The highest clip on a sound row at a moment.
-    fn heard_only_at(&self, time: Ticks) -> Option<Clip> {
-        self.audio_tracks().iter().find_map(|track| {
-            track
-                .clips()
-                .iter()
-                .find(|clip| time >= clip.start && time < clip.end())
-                .copied()
-        })
+            .or_else(|| playing_at(self.audio_tracks(), time))
     }
 
     /// Dead space: stretches where nothing plays on any row. Sound on its own isn't dead space.
@@ -355,8 +323,7 @@ impl Tracks {
         wanted: Ticks,
         target: TrackTarget,
     ) -> ClipId {
-        let kind = Self::kind_of_picture(media);
-        let index = self.make_room(target, kind);
+        let index = self.make_room(target, Self::kind_of(media, false));
         let id = self.tracks[index].place(media, source, wanted);
         self.refresh();
         id
@@ -425,12 +392,7 @@ impl Tracks {
         target: TrackTarget,
         sound_only: bool,
     ) -> ClipId {
-        let kind = if sound_only {
-            RowKind::Sound
-        } else {
-            Self::kind_of_picture(media)
-        };
-        let index = self.make_room(target, kind);
+        let index = self.make_room(target, Self::kind_of(media, sound_only));
         let id = self.tracks[index].place_copy(clip, media, wanted);
         self.refresh();
         id
@@ -1058,8 +1020,10 @@ impl Tracks {
         }
     }
 
-    fn kind_of_picture(media: MediaId) -> RowKind {
-        if media.is_title() {
+    fn kind_of(media: MediaId, sound_only: bool) -> RowKind {
+        if sound_only {
+            RowKind::Sound
+        } else if media.is_title() {
             RowKind::Text
         } else {
             RowKind::Picture
@@ -1259,6 +1223,14 @@ impl Tracks {
     }
 }
 
+/// The highest clip on these rows at a moment.
+fn playing_at(rows: &[Timeline], time: Ticks) -> Option<Clip> {
+    rows.iter()
+        .flat_map(Timeline::clips)
+        .find(|clip| time >= clip.start && time < clip.end())
+        .copied()
+}
+
 /// The stretches with nothing on any of these rows, up to the last clip.
 fn gaps_between(rows: &[Timeline]) -> Vec<TimeRange> {
     let mut filled: Vec<TimeRange> = rows
@@ -1324,7 +1296,6 @@ fn visible_pieces(clip: Clip, covered: &[TimeRange], pieces: &mut Vec<Clip>) {
     }
 }
 
-/// The stretch of a clip between two moments on the timeline.
 /// The moments where what shows can change because of this clip.
 fn moments_of(clip: &Clip) -> Vec<Ticks> {
     let mut moments = vec![clip.start, clip.end()];
@@ -1352,14 +1323,13 @@ fn joining_partner(clips: &[Clip], index: usize, time: Ticks) -> Option<Clip> {
 
 /// Works out whether two neighbours in a stack, lowest first, are the sides of a transition.
 pub fn join_between(lower: &Clip, upper: &Clip, now: Ticks) -> Option<LayerJoin> {
-    let (going, coming, goes_out) = if lower.transition.is_some() && lower.end() == upper.start {
-        (lower, upper, true)
+    let (going, goes_out) = if lower.transition.is_some() && lower.end() == upper.start {
+        (lower, true)
     } else if upper.transition.is_some() && upper.end() == lower.start {
-        (upper, lower, false)
+        (upper, false)
     } else {
         return None;
     };
-    let _ = coming;
     let transition = going.transition?;
     Some(LayerJoin {
         kind: transition.kind,
@@ -1368,6 +1338,7 @@ pub fn join_between(lower: &Clip, upper: &Clip, now: Ticks) -> Option<LayerJoin>
     })
 }
 
+/// The stretch of a clip between two moments on the timeline.
 fn piece_of(clip: Clip, start: Ticks, end: Ticks, number: u64) -> Clip {
     let id = if number == 0 {
         clip.id
@@ -1688,7 +1659,7 @@ mod tests {
             let file = ProjectFile::capture("test", Vec::new(), &tracks);
             let text = file.to_text().expect("it can be written");
             let read = ProjectFile::from_text(&text).expect("it reads");
-            let back = Tracks::restore(&read.tracks, |id| Some(MediaId(id)));
+            let back = Tracks::restore(&read.tracks, &[], &[], |id| Some(MediaId(id)));
             let clip = back.tracks()[0].clips()[0];
             assert_eq!(clip.look, look);
             assert_eq!(
@@ -2917,11 +2888,26 @@ mod tests {
     }
 
     #[test]
+    fn removing_one_gap_leaves_the_others() {
+        let mut tracks = Tracks::default();
+        let early = tracks.place(VIDEO, range(0, 10), Ticks(5), TrackTarget::New(0));
+        let late = tracks.place(VIDEO, range(0, 10), Ticks(30), TrackTarget::Existing(0));
+        assert_eq!(tracks.gaps(), [range(0, 5), range(15, 30)]);
+
+        assert!(tracks.remove_gap(Ticks(2)));
+
+        assert_eq!(tracks.clip(early).map(|clip| clip.start), Some(Ticks(0)));
+        assert_eq!(tracks.clip(late).map(|clip| clip.start), Some(Ticks(25)));
+        assert_eq!(tracks.gaps(), [range(10, 25)]);
+    }
+
+    #[test]
     fn removing_a_gap_that_is_not_there_changes_nothing() {
         let (mut tracks, ..) = lower_with_upper((0, 100), (0, 10));
         let before = tracks.clone();
 
         assert!(!tracks.remove_gap(Ticks(50)));
+        assert!(!tracks.remove_gap(Ticks(500)));
         assert_eq!(tracks, before);
     }
 

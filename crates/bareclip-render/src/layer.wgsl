@@ -31,8 +31,6 @@ struct Layer {
     // How much of the filter to use, how many seconds into the clip this is, how long the clip
     // lasts, and 1 if any effect is on.
     amounts: vec4<f32>,
-    // The size of the picture as stored, and of the place it is drawn, in pixels.
-    sizes: vec4<f32>,
     // Which effects are on, one bit each in the panel's order.
     effects_on: vec4<u32>,
     // Each effect's settings, as shares of their ranges.
@@ -162,7 +160,7 @@ fn seconds() -> f32 {
 
 // The place's width over its height.
 fn aspect() -> f32 {
-    return layer.sizes.z / max(layer.sizes.w, 1.0);
+    return layer.half_size.x / max(layer.half_size.y, 0.5);
 }
 
 // A well-mixed whole number from another, after the PCG generator's output step.

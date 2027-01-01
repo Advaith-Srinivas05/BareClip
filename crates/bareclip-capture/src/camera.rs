@@ -142,12 +142,6 @@ impl CameraView {
         Self::default()
     }
 
-    /// The newest picture and how many have arrived so far, if any has.
-    pub fn latest(&self) -> Option<(Picture, u64)> {
-        let latest = self.0.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        latest.0.clone().map(|picture| (picture, latest.1))
-    }
-
     pub fn state(&self) -> CameraState {
         self.0
             .state
@@ -170,7 +164,8 @@ impl CameraView {
 
 impl PictureSource for CameraView {
     fn latest(&self) -> Option<(Picture, u64)> {
-        CameraView::latest(self)
+        let latest = self.0.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        latest.0.clone().map(|picture| (picture, latest.1))
     }
 
     /// The mode's size once running, or the newest picture's before that.
@@ -222,16 +217,6 @@ impl CameraCapture {
     /// A look at the camera that stays useful after the capture is handed to a recording.
     pub fn view(&self) -> CameraView {
         self.view.clone()
-    }
-}
-
-impl PictureSource for CameraCapture {
-    fn latest(&self) -> Option<(Picture, u64)> {
-        self.view.latest()
-    }
-
-    fn size(&self) -> (u32, u32) {
-        PictureSource::size(&self.view)
     }
 }
 
@@ -438,7 +423,7 @@ fn format_rank(subtype: GUID) -> u8 {
     }
 }
 
-/// One of the camera's own formats, with where it is in the camera's list.
+/// One of the camera's own formats, and its `format_rank`.
 struct Native {
     media_type: IMFMediaType,
     mode: CameraMode,
@@ -707,7 +692,6 @@ unsafe fn picture_from(sample: &IMFSample, layout: Layout) -> Option<Picture> {
             width,
             height,
             bgra,
-            shown_at: sample.GetSampleTime().unwrap_or(0),
         })
     }
 }
@@ -883,7 +867,6 @@ mod tests {
             width: 4,
             height: 2,
             bgra: vec![0; 32],
-            shown_at: 0,
         });
         assert_eq!(PictureSource::size(&view), (4, 2));
         assert_eq!(view.latest().map(|(_, count)| count), Some(1));
@@ -923,7 +906,7 @@ mod tests {
             "{:?}",
             view.state()
         );
-        assert!(capture.latest().is_none());
+        assert!(view.latest().is_none());
     }
 
     /// A short video, written by BareClip's own encoder, from one picture given as blue, green,
@@ -936,7 +919,6 @@ mod tests {
             width,
             height,
             frame_rate: (30, 1),
-            bit_rate: 2_000_000,
             sound_tracks: Vec::new(),
             quality: Quality::Balanced,
             format: VideoFormat::H264,
@@ -1093,17 +1075,14 @@ mod tests {
             frame_rate: mode.whole_frame_rate(),
             ..crate::ScreenSettings::default()
         };
-        let recording =
-            crate::ScreenRecording::start(&path, Box::new(capture), Vec::new(), settings)
-                .expect("the recording starts");
+        let pictures = Box::new(view.clone());
+        let recording = crate::ScreenRecording::start(&path, pictures, Vec::new(), settings, false)
+            .expect("the recording starts");
         let counted_from = view.latest().map_or(0, |(_, count)| count);
         thread::sleep(Duration::from_secs(3));
         let counted = view.latest().map_or(0, |(_, count)| count) - counted_from;
-        let report = recording.stop().expect("the recording finishes");
-        println!(
-            "{counted} pictures came in 3 s, recorded {:.2} s with {}",
-            report.seconds, report.encoder
-        );
+        let seconds = recording.stop().expect("the recording finishes");
+        println!("{counted} pictures came in 3 s, recorded {seconds:.2} s");
         assert!(
             f64::from(counted as u32) > 3.0 * mode.frames_per_second() * 0.5,
             "at least half the frame rate arrived"

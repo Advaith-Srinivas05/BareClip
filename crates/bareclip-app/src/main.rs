@@ -203,7 +203,7 @@ fn open_window(wanted: Option<GpuId>, waiting: WaitingLaunch) -> eframe::Result 
                     let mut editor = build_editor(ctx, gpu.as_ref(), storage::app_folder(), true);
                     let maximize = window
                         .is_some_and(|window| window_place::restore(window, editor.saved_window()));
-                    if launch.edit() {
+                    if launch.kind == handoff::LaunchKind::Edit {
                         editor.edit_files(&launch.paths);
                     } else if !launch.paths.is_empty() {
                         editor.import(ctx, &launch.paths);
@@ -617,7 +617,7 @@ mod tests {
         viewer.open(&ctx, &first);
         let first = viewer.current_path().unwrap().to_owned();
 
-        viewer.open_trimmer(&ctx);
+        viewer.open_trimmer();
         take_handed(&mut viewer, &ctx, &[handed(&second)], sent_elsewhere);
         assert!(viewer.is_trimming(), "the trim stays");
         assert_eq!(viewer.current_path(), Some(first.as_path()));

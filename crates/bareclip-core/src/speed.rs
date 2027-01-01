@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::time::Ticks;
+use crate::time::{Ticks, round_div};
 
 /// Speeds are millionths, so saving and undo stay exact. This is as recorded.
 pub const NORMAL: u32 = 1_000_000;
@@ -27,18 +27,6 @@ impl Default for Speed {
     }
 }
 
-/// Divides, rounding to the nearest whole number either way, because `/` alone would round towards
-/// zero and treat moves left and right differently.
-fn divided(number: i128, by: i128) -> i64 {
-    let half = by / 2;
-    let rounded = if number >= 0 {
-        (number + half) / by
-    } else {
-        (number - half) / by
-    };
-    rounded as i64
-}
-
 impl Speed {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -59,18 +47,18 @@ impl Speed {
 
     /// How much footage plays in a stretch of the timeline.
     pub fn in_footage(&self, on_timeline: Ticks) -> Ticks {
-        Ticks(divided(
+        Ticks(round_div(
             i128::from(on_timeline.0) * i128::from(self.rate),
             i128::from(NORMAL),
-        ))
+        ) as i64)
     }
 
     /// How long a stretch of footage lasts on the timeline.
     pub fn on_timeline(&self, footage: Ticks) -> Ticks {
-        Ticks(divided(
+        Ticks(round_div(
             i128::from(footage.0) * i128::from(NORMAL),
             i128::from(self.rate),
-        ))
+        ) as i64)
     }
 
     /// As a plain number, where 2 is twice as fast. This is only for sound and showing to people,

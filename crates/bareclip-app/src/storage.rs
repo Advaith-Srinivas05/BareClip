@@ -762,7 +762,7 @@ pub fn discard_recovery(path: &Path) {
 /// go of however the process ends, like a recovery copy's.
 pub struct RecordingMarker {
     path: PathBuf,
-    lock: Option<File>,
+    lock: File,
 }
 
 impl RecordingMarker {
@@ -779,28 +779,14 @@ impl RecordingMarker {
         let lock = open_lock(&lock_path(&path))?;
         lock.lock()?;
         write_atomic(&path, recording.to_string_lossy().as_bytes())?;
-        Ok(Self {
-            path,
-            lock: Some(lock),
-        })
+        Ok(Self { path, lock })
     }
 
     /// The recording stopped properly, so there is nothing to offer.
-    pub fn finish(mut self) {
-        self.lock = None;
-        discard_recovery(&self.path);
-    }
-
-    /// Lets go of the lock without tidying up, as a crash would.
-    #[cfg(test)]
-    pub fn abandon(mut self) {
-        self.lock = None;
-    }
-}
-
-impl Drop for RecordingMarker {
-    fn drop(&mut self) {
-        self.lock = None;
+    pub fn finish(self) {
+        let Self { path, lock } = self;
+        drop(lock);
+        discard_recovery(&path);
     }
 }
 
@@ -1474,9 +1460,7 @@ mod tests {
         let folder = temporary_folder("recording-cut-short");
         let file = folder.join("Microphone.m4a");
         fs::write(&file, "sound").expect("written");
-        RecordingMarker::start(&folder, &file)
-            .expect("it starts")
-            .abandon();
+        drop(RecordingMarker::start(&folder, &file).expect("it starts"));
         let found = cut_short_recordings(&folder);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].file, file);
@@ -1487,9 +1471,7 @@ mod tests {
     #[test]
     fn a_cut_short_recording_with_no_file_is_forgotten() {
         let folder = temporary_folder("recording-no-file");
-        RecordingMarker::start(&folder, &folder.join("never made.m4a"))
-            .expect("it starts")
-            .abandon();
+        drop(RecordingMarker::start(&folder, &folder.join("never made.m4a")).expect("it starts"));
         assert!(cut_short_recordings(&folder).is_empty());
         let left = fs::read_dir(folder.join(RECORDING_FOLDER))
             .expect("the folder is there")

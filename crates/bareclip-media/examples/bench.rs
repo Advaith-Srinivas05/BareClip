@@ -184,7 +184,7 @@ fn main() {
     while started.elapsed().as_secs_f64() < 5.0 {
         match preview.next_step(None).expect("decoding works") {
             DecodeStep::Frame(_) => shown += 1,
-            DecodeStep::Skipped { .. } => {}
+            DecodeStep::Skipped => {}
             DecodeStep::End => break,
         }
     }
@@ -211,7 +211,7 @@ fn main() {
         let first = loop {
             match preview.next_step(None).expect("decoding works") {
                 DecodeStep::Frame(frame) => break frame,
-                DecodeStep::Skipped { .. } => {}
+                DecodeStep::Skipped => {}
                 DecodeStep::End => panic!("the video ended early"),
             }
         };
@@ -220,7 +220,7 @@ fn main() {
             loop {
                 match preview.next_step(Some(worst)).expect("decoding works") {
                     DecodeStep::Frame(_) => break,
-                    DecodeStep::Skipped { .. } => {}
+                    DecodeStep::Skipped => {}
                     DecodeStep::End => panic!("the video ended early"),
                 }
             }

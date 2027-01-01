@@ -152,11 +152,8 @@ pub struct SoundEngine {
 impl SoundEngine {
     /// Connects to the sound card, paused. Fails on computers with no output device.
     pub fn open() -> Result<Self, String> {
-        let mut output = AudioOutput::open()?;
+        let (output, producer) = AudioOutput::open()?;
         let rate = output.sample_rate();
-        let producer = output
-            .take_producer()
-            .ok_or_else(|| "The sound output is already in use.".to_owned())?;
         let state = output.state();
         let ready = Arc::new(AtomicBool::new(false));
         let problem = Arc::new(std::sync::Mutex::new(None));
