@@ -13,6 +13,8 @@ use ffmpeg_next::{self as ffmpeg, Packet, codec, encoder, ffi, format, media::Ty
 
 use crate::error::MediaError;
 
+mod boxes;
+
 /// One stream of a file, described.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamDetails {
@@ -255,7 +257,8 @@ pub struct TagChanges {
 
 /// Writes a copy of a file with changed tags, copying every stream, the chapters and the
 /// other tags exactly, with nothing re-encoded. `progress` gets the share of the file copied.
-/// A cancelled or failed copy leaves no file behind.
+/// A copy that would lose another tag fails, naming it. A cancelled or failed copy leaves no
+/// file behind.
 pub fn write_with_tags(
     source: &Path,
     copy: &Path,
@@ -264,7 +267,24 @@ pub fn write_with_tags(
     mut progress: impl FnMut(f32),
 ) -> Result<(), MediaError> {
     crate::init()?;
-    let result = copy_with_tags(source, copy, changes, cancel, &mut progress);
+    let muxer = guess_muxer(source)?;
+    let in_boxes = matches!(muxer.as_str(), "mp4" | "mov" | "ipod");
+    let refuse_if_any = |lost: Vec<String>| {
+        if lost.is_empty() {
+            Ok(())
+        } else {
+            Err(MediaError::TagsLost(lost))
+        }
+    };
+    if in_boxes {
+        refuse_if_any(boxes::track_tags(source)?)?;
+    }
+    let result = copy_with_tags(source, copy, changes, cancel, &mut progress).and_then(|()| {
+        if in_boxes {
+            boxes::carry_tags(source, copy, changes, muxer == "mov")?;
+        }
+        refuse_if_any(lost_tags(source, copy, changes)?)
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(copy);
     }
@@ -321,6 +341,14 @@ fn copy_with_tags(
         )?;
     }
     let mut metadata = input.metadata().to_owned();
+    // An MP4 that keeps this twice gives both in one value, which the muxer can't read.
+    if let Some((first, _)) = input
+        .metadata()
+        .get("creation_time")
+        .and_then(|times| times.split_once(';'))
+    {
+        metadata.set("creation_time", first);
+    }
     if let Some(artist) = &changes.artist {
         set_or_remove(&mut metadata, "artist", artist);
     }
@@ -363,6 +391,56 @@ fn copy_with_tags(
     output.write_trailer()?;
     progress(1.0);
     Ok(())
+}
+
+/// Every tag of a file, each with the stream it is on, or none for the file's own. Streams
+/// FFmpeg hides are left out and not counted, as they are in a copy.
+fn all_tags(path: &Path) -> Result<Vec<(Option<usize>, String, String)>, MediaError> {
+    let input = format::input(path)?;
+    let mut tags = Vec::new();
+    let mut add = |stream, metadata: ffmpeg::DictionaryRef| {
+        for (key, value) in metadata.iter() {
+            tags.push((stream, key.to_ascii_lowercase(), value.to_owned()));
+        }
+    };
+    add(None, input.metadata());
+    let shown = input.streams().filter(|stream| {
+        // SAFETY: the stream is live, and `discard` is a plain field.
+        unsafe { (*stream.as_ptr()).discard != ffi::AVDiscard::AVDISCARD_ALL }
+    });
+    for (place, stream) in shown.enumerate() {
+        add(Some(place), stream.metadata());
+    }
+    Ok(tags)
+}
+
+/// The names of the source's tags that the copy doesn't have, or has with another value, apart
+/// from those being changed and those the muxer always writes itself.
+fn lost_tags(source: &Path, copy: &Path, changes: &TagChanges) -> Result<Vec<String>, MediaError> {
+    let kept = all_tags(copy)?;
+    let mut lost: Vec<String> = all_tags(source)?
+        .into_iter()
+        .filter(|tag| {
+            let (stream, key, _) = tag;
+            let expected = match key.as_str() {
+                "encoder" | "major_brand" | "minor_version" | "compatible_brands" => true,
+                // MP4 and MOV streams take the file's time, and Matroska measures each stream.
+                "creation_time" if stream.is_some() => true,
+                "duration" => stream.is_some(),
+                "creation_time" => changes.creation_time.is_some(),
+                // MP4 gives a tag that names its language a second time, such as `artist-eng`.
+                key => {
+                    changes.artist.is_some()
+                        && (key == "artist" || (key.starts_with("artist-") && key.len() == 10))
+                }
+            };
+            !expected && !kept.contains(tag)
+        })
+        .map(|(_, key, _)| key)
+        .collect();
+    lost.sort();
+    lost.dedup();
+    Ok(lost)
 }
 
 fn set_or_remove(metadata: &mut ffmpeg::Dictionary, key: &str, value: &str) {

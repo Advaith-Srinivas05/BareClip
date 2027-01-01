@@ -13,6 +13,8 @@ pub enum MediaError {
     CannotJoin(String),
     GapNeedsEncoder,
     Render(String),
+    /// Tags a changed copy wouldn't keep.
+    TagsLost(Vec<String>),
     Cancelled,
 }
 
@@ -32,6 +34,11 @@ impl fmt::Display for MediaError {
                 "Dead space can't be written for this video's format. Remove the gaps to export it.",
             ),
             Self::Render(reason) => f.write_str(reason),
+            Self::TagsLost(names) => write!(
+                f,
+                "Other details in it would be lost: {}.",
+                names.join(", ")
+            ),
             Self::Cancelled => f.write_str("Export cancelled."),
         }
     }

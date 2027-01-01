@@ -26,6 +26,8 @@ use windows_sys::Win32::{
 
 use crate::components::DateTime;
 
+mod recycle;
+
 /// How long a change waits for readers that are still letting go of the file.
 const WAIT_FOR_READERS: Duration = Duration::from_secs(2);
 /// Names Windows keeps for devices, which no file can have, with or without an extension.
@@ -129,40 +131,30 @@ pub fn rename(path: &Path, new_stem: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Moves a file to the Recycle Bin, quietly, so it can be brought back from there.
+/// Moves a file to the Recycle Bin, quietly, so it can be brought back from there. A file Windows
+/// can't keep there, such as one on a network drive, is left alone and the reason given.
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
-    use windows_sys::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
-        SHFileOperationW,
-    };
     let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
-    if !absolute.exists() {
+    let Ok(details) = std::fs::metadata(&absolute) else {
         return Err("The file isn't there any more.".to_owned());
-    }
-    // The list of files ends in two zeros.
-    let from: Vec<u16> = absolute.as_os_str().encode_wide().chain([0, 0]).collect();
-    let mut operation = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: from.as_ptr(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
-        ..Default::default()
     };
-    // SAFETY: the structure and the list it points to live until the call returns.
-    let result = unsafe { SHFileOperationW(&mut operation) };
-    if result != 0 || operation.fAnyOperationsAborted != 0 {
-        return Err(format!("Windows gave error {result}."));
-    }
+    recycle::check(&absolute, details.len())?;
+    recycle::recycle(&absolute)?;
     if absolute.exists() {
         return Err("It is still in use.".to_owned());
     }
     Ok(())
 }
 
+/// File times count tenths of a microsecond from 1601, which is this long before 1970.
+const FROM_1601: Duration = Duration::from_secs(11_644_473_600);
+
 fn to_file_time(time: SystemTime) -> FILETIME {
-    // File times count tenths of a microsecond from 1601, which is this long before 1970.
-    const FROM_1601: u64 = 11_644_473_600 * 10_000_000;
-    let since_1970 = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let ticks = FROM_1601 + since_1970.as_nanos() as u64 / 100;
+    let since_1601 = match time.duration_since(UNIX_EPOCH) {
+        Ok(since_1970) => FROM_1601 + since_1970,
+        Err(before_1970) => FROM_1601.saturating_sub(before_1970.duration()),
+    };
+    let ticks = (since_1601.as_nanos() / 100) as u64;
     FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -170,9 +162,11 @@ fn to_file_time(time: SystemTime) -> FILETIME {
 }
 
 fn from_file_time(time: FILETIME) -> SystemTime {
-    const FROM_1601: u64 = 11_644_473_600 * 10_000_000;
     let ticks = u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
-    UNIX_EPOCH + Duration::from_nanos(ticks.saturating_sub(FROM_1601) * 100)
+    // In two parts, because counting every nanosecond runs out in the year 2554.
+    UNIX_EPOCH - FROM_1601
+        + Duration::from_secs(ticks / 10_000_000)
+        + Duration::from_nanos(ticks % 10_000_000 * 100)
 }
 
 fn to_parts(time: SYSTEMTIME) -> DateTime {
@@ -224,7 +218,10 @@ pub fn local_parts(time: SystemTime) -> DateTime {
     let utc = from_parts(utc_parts(time));
     let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
     // SAFETY: a null time zone means this PC's, and both are locals.
-    unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) };
+    if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0 {
+        // The first hours of 1601, which are before Windows' first moment west of Greenwich.
+        return to_parts(utc);
+    }
     to_parts(local)
 }
 
@@ -293,16 +290,18 @@ pub fn set_file_times(
 }
 
 /// Puts a rewritten copy in place of the original. Windows keeps the original's Created date
-/// and other details, and the copy's name is gone afterwards.
-pub fn swap_in(original: &Path, copy: &Path) -> std::io::Result<()> {
-    let (original_name, copy_name) = (wide(original), wide(copy));
-    retrying(|| {
-        // SAFETY: both names are nul-terminated and live until the call returns.
+/// and other details, and the copy's name is gone afterwards. If it can't, the original stays
+/// and the copy goes, or the problem says where both are. Gives where the original is if it
+/// couldn't be removed afterwards.
+pub fn swap_in(original: &Path, copy: &Path) -> Result<Option<PathBuf>, String> {
+    swap_in_with(original, copy, |original, copy, old| {
+        let (original, copy, old) = (wide(original), wide(copy), wide(old));
+        // SAFETY: the names are nul-terminated and live until the call returns.
         let swapped = unsafe {
             ReplaceFileW(
-                original_name.as_ptr(),
-                copy_name.as_ptr(),
-                std::ptr::null(),
+                original.as_ptr(),
+                copy.as_ptr(),
+                old.as_ptr(),
                 REPLACEFILE_IGNORE_MERGE_ERRORS,
                 std::ptr::null(),
                 std::ptr::null(),
@@ -314,7 +313,63 @@ pub fn swap_in(original: &Path, copy: &Path) -> std::io::Result<()> {
             Err(unsafe { GetLastError() })
         }
     })
-    .map_err(|code| std::io::Error::from_raw_os_error(code as i32))
+}
+
+/// `replace` puts the second file in place of the first, which it moves to the third name, or
+/// gives Windows' error.
+fn swap_in_with(
+    original: &Path,
+    copy: &Path,
+    replace: impl Fn(&Path, &Path, &Path) -> Result<(), u32>,
+) -> Result<Option<PathBuf>, String> {
+    let is_there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    // Without a name for the original to wait under, Windows can fail with it already gone. A
+    // file from an earlier failure may be the only one left, so its name isn't used again.
+    let old = (1..)
+        .map(|count| old_path_for(original, count))
+        .find(|old| !is_there(old))
+        .unwrap_or_default();
+    // The copy has to be on the drive itself before the original goes.
+    let swapped = std::fs::File::options()
+        .write(true)
+        .open(copy)
+        .and_then(|copy| copy.sync_all())
+        .and_then(|()| {
+            retrying(|| replace(original, copy, &old))
+                .map_err(|code| std::io::Error::from_raw_os_error(code as i32))
+        });
+    let Err(error) = swapped else {
+        let removed = retrying(|| {
+            std::fs::remove_file(&old)
+                .map_err(|error| error.raw_os_error().unwrap_or_default() as u32)
+        });
+        return Ok((removed.is_err() && is_there(&old)).then_some(old));
+    };
+    if !is_there(original) && is_there(&old) {
+        let (from, to) = (wide(&old), wide(original));
+        // SAFETY: both names are nul-terminated and live until the call returns.
+        let _ = retrying(
+            || match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } {
+                0 => Err(unsafe { GetLastError() }),
+                _ => Ok(()),
+            },
+        );
+    }
+    if is_there(original) {
+        let _ = std::fs::remove_file(copy);
+        return Err(format!(
+            "The changed copy couldn't take the file's place. {error}"
+        ));
+    }
+    let kept = if is_there(&old) {
+        format!("The file is now {}, and the", old.display())
+    } else {
+        "The file isn't in its place any more. The".to_owned()
+    };
+    Err(format!(
+        "Windows stopped partway through the change. {kept} changed copy is {}. {error}",
+        copy.display()
+    ))
 }
 
 /// How much room is free on the drive holding a folder.
@@ -429,6 +484,21 @@ pub fn copy_path_for(path: &Path) -> PathBuf {
         Some(extension) => format!("~{stem}.bareclip-copy.{}", extension.to_string_lossy()),
         None => format!("~{stem}.bareclip-copy"),
     };
+    path.with_file_name(name)
+}
+
+/// Where the original waits while a copy takes its place.
+fn old_path_for(path: &Path, count: u32) -> PathBuf {
+    let mut name = std::ffi::OsString::from("~");
+    name.push(path.file_stem().unwrap_or_default());
+    name.push(match count {
+        1 => ".bareclip-old".to_owned(),
+        _ => format!(".bareclip-old-{count}"),
+    });
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
     path.with_file_name(name)
 }
 

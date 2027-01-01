@@ -112,6 +112,30 @@ fn local_and_utc_times_go_there_and_back() {
 }
 
 #[test]
+fn dates_long_before_1970_and_far_ahead_are_kept() {
+    let clip = file_in(&folder("old-dates"), "clip.mp4", b"a");
+    for typed in [
+        "1601-01-03 00:00:00",
+        "1901-02-03 04:05:06",
+        "1965-06-01 07:08:09",
+        "1969-12-31 23:59:59",
+        "1970-01-03 00:00:00",
+        "2600-01-01 00:00:00",
+        "9999-12-30 23:59:59",
+    ] {
+        let utc = from_utc(date(typed)).unwrap();
+        assert_eq!(utc_parts(utc), date(typed), "in UTC");
+        let moment = from_local(date(typed)).unwrap();
+        assert_eq!(local_parts(moment), date(typed), "on this PC's clock");
+
+        set_file_times(&clip, Some(moment), Some(moment)).unwrap();
+        let (created, modified) = file_times(&clip).unwrap();
+        assert_eq!(local_parts(created), date(typed), "Created");
+        assert_eq!(local_parts(modified), date(typed), "Modified");
+    }
+}
+
+#[test]
 fn a_swapped_in_copy_keeps_the_originals_created_date() {
     let folder = folder("swap");
     let original = file_in(&folder, "clip.mp4", b"old");
@@ -125,11 +149,141 @@ fn a_swapped_in_copy_keeps_the_originals_created_date() {
     );
     std::fs::write(&copy, b"new").unwrap();
 
-    swap_in(&original, &copy).unwrap();
+    assert_eq!(swap_in(&original, &copy), Ok(None));
+    assert_eq!(names_in(&folder), ["clip.mp4"], "nothing is left beside it");
     assert_eq!(std::fs::read(&original).unwrap(), b"new");
     assert!(!copy.exists());
     let (kept, _) = file_times(&original).unwrap();
     assert_eq!(local_parts(kept), date("2020-05-05 05:05:05"));
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// An original and its copy, ready to swap.
+fn ready_to_swap(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let folder = folder(name);
+    let original = file_in(&folder, "clip.mp4", b"old");
+    let copy = copy_path_for(&original);
+    std::fs::write(&copy, b"new").unwrap();
+    (folder, original, copy)
+}
+
+#[test]
+fn a_swap_that_fails_keeps_the_original_whatever_state_windows_leaves() {
+    use windows_sys::Win32::Foundation::{
+        ERROR_UNABLE_TO_MOVE_REPLACEMENT, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+        ERROR_UNABLE_TO_REMOVE_REPLACED,
+    };
+    for code in [
+        ERROR_UNABLE_TO_REMOVE_REPLACED,
+        ERROR_UNABLE_TO_MOVE_REPLACEMENT,
+        ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+    ] {
+        let (folder, original, copy) = ready_to_swap(&format!("swap-{code}"));
+        let problem = swap_in_with(&original, &copy, |original, _, old| {
+            // Only the last one leaves the original under its other name.
+            if code == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 {
+                std::fs::rename(original, old).unwrap();
+            }
+            Err(code)
+        })
+        .unwrap_err();
+        assert!(
+            problem.starts_with("The changed copy couldn't take the file's place."),
+            "{problem}"
+        );
+        assert_eq!(names_in(&folder), ["clip.mp4"], "error {code}");
+        assert_eq!(std::fs::read(&original).unwrap(), b"old", "error {code}");
+    }
+}
+
+#[test]
+fn an_original_that_cant_be_put_back_is_kept_with_the_copy_and_both_are_named() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (folder, original, copy) = ready_to_swap("swap-stuck");
+    let old = old_path_for(&original, 1);
+    let holding = std::cell::RefCell::new(None);
+    let problem = swap_in_with(&original, &copy, |original, _, old| {
+        std::fs::rename(original, old).unwrap();
+        // Another program reading it, which keeps it from being moved back.
+        let reader = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(old);
+        *holding.borrow_mut() = Some(reader.unwrap());
+        Err(1177)
+    })
+    .unwrap_err();
+    assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"new");
+    assert_eq!(names_in(&folder).len(), 2);
+    for path in [&old, &copy] {
+        assert!(problem.contains(&*path.to_string_lossy()), "{problem}");
+    }
+}
+
+#[test]
+fn the_copy_is_kept_when_the_original_is_nowhere() {
+    let (_, original, copy) = ready_to_swap("swap-gone");
+    let problem = swap_in_with(&original, &copy, |original, _, _| {
+        std::fs::remove_file(original).unwrap();
+        Err(1176)
+    })
+    .unwrap_err();
+    assert_eq!(std::fs::read(&copy).unwrap(), b"new");
+    assert!(problem.contains(&*copy.to_string_lossy()), "{problem}");
+}
+
+#[test]
+fn a_file_another_program_holds_stays_as_it_was() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (folder, original, copy) = ready_to_swap("swap-held");
+    let reader = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&original)
+        .unwrap();
+    assert!(swap_in(&original, &copy).is_err());
+    assert_eq!(names_in(&folder), ["clip.mp4"]);
+    assert_eq!(std::fs::read(&original).unwrap(), b"old");
+    drop(reader);
+}
+
+#[test]
+fn a_file_left_by_an_earlier_failed_swap_is_not_overwritten() {
+    let (folder, original, copy) = ready_to_swap("swap-again");
+    let earlier = old_path_for(&original, 1);
+    std::fs::write(&earlier, b"the only one").unwrap();
+    assert_eq!(swap_in(&original, &copy), Ok(None));
+    assert_eq!(std::fs::read(&original).unwrap(), b"new");
+    assert_eq!(std::fs::read(&earlier).unwrap(), b"the only one");
+    assert_eq!(names_in(&folder).len(), 2, "and nothing new is left");
+}
+
+#[test]
+fn an_original_that_cant_be_removed_after_the_swap_is_named() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_, original, copy) = ready_to_swap("swap-stray");
+    let holding = std::cell::RefCell::new(None);
+    let left = swap_in_with(&original, &copy, |original, copy, old| {
+        std::fs::rename(original, old).unwrap();
+        std::fs::rename(copy, original).unwrap();
+        let reader = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(old);
+        *holding.borrow_mut() = Some(reader.unwrap());
+        Ok(())
+    });
+    assert_eq!(left, Ok(Some(old_path_for(&original, 1))));
+    assert_eq!(std::fs::read(&original).unwrap(), b"new");
 }
 
 #[test]
@@ -234,6 +388,52 @@ fn a_deleted_file_goes_to_the_recycle_bin_and_can_come_back() {
     std::fs::remove_file(record).unwrap();
     assert_eq!(std::fs::read(&clip).unwrap(), b"keep me");
     assert!(move_to_recycle_bin(&folder.join("gone.mp4")).is_err());
+}
+
+/// The same file through this PC's own network share for its drive, where Windows keeps no
+/// Recycle Bin. `None` where the share can't be reached.
+fn over_the_network(path: &Path) -> Option<PathBuf> {
+    let path = long_form(path).to_string_lossy().into_owned();
+    let (drive, rest) = path.split_once(':')?;
+    let shared = PathBuf::from(format!(r"\\localhost\{drive}${rest}"));
+    shared.exists().then_some(shared)
+}
+
+#[test]
+fn a_file_windows_cant_recycle_is_kept() {
+    let folder = folder("no recycle bin");
+    let clip = file_in(&folder, "only copy.mp4", b"keep me");
+    let Some(shared) = over_the_network(&clip) else {
+        eprintln!("not checked: this PC's own share can't be reached");
+        return;
+    };
+
+    let result = move_to_recycle_bin(&shared);
+    assert!(clip.exists(), "the only copy was destroyed: {result:?}");
+    assert_eq!(std::fs::read(&clip).unwrap(), b"keep me");
+    assert!(result.unwrap_err().contains("no Recycle Bin"));
+
+    // Windows' own delete refuses too, for a drive whose settings don't show it has no bin.
+    let result = recycle::recycle(&shared);
+    assert_eq!(std::fs::read(&clip).unwrap(), b"keep me");
+    assert!(result.unwrap_err().contains("no Recycle Bin"));
+}
+
+#[test]
+fn a_file_still_in_use_is_kept_and_says_so() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let clip = file_in(&folder("in use"), "playing.mp4", b"keep me");
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&clip)
+        .unwrap();
+    assert_eq!(
+        move_to_recycle_bin(&clip),
+        Err("It is still in use.".to_owned())
+    );
+    drop(reader);
+    assert_eq!(std::fs::read(&clip).unwrap(), b"keep me");
 }
 
 #[test]

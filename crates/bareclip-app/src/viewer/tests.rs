@@ -2074,6 +2074,43 @@ fn the_artist_and_creation_time_are_written_into_the_file_keeping_its_dates() {
 }
 
 #[test]
+fn a_creation_time_the_file_cant_hold_is_refused_and_nothing_is_written() {
+    let ctx = context();
+    let folder = folder_of_videos("info-old-time", &["clip.mp4"]);
+    let (mp4, mkv) = (folder.join("clip.mp4"), folder.join("clip.mkv"));
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&mp4)
+        .args(["-c", "copy"])
+        .arg(&mkv)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for (path, typed) in [
+        (&mp4, "1965-06-01 12:00"),
+        (&mp4, "2045-06-01 12:00"),
+        (&mkv, "1965-06-01 12:00"),
+    ] {
+        let before = std::fs::read(path).unwrap();
+        let mut viewer = opened(&ctx, path);
+        viewer.toggle_info();
+        wait_for_details(&ctx, &mut viewer);
+        type_text(&ctx, &mut viewer, info::MADE_LABEL, typed);
+        wait_for(&ctx, &mut viewer, "any rewrite", |viewer| {
+            !viewer.is_rewriting()
+        });
+        let what = format!("{typed} in {}", path.display());
+        assert!(std::fs::read(path).unwrap() == before, "{what} was written");
+        let problem = viewer.info.as_ref().unwrap().problem.clone();
+        assert!(
+            problem.is_some_and(|problem| problem.contains("can't hold")),
+            "{what}"
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "{what}");
+    }
+}
+
+#[test]
 fn a_kind_of_file_whose_tags_cant_be_written_shows_them_read_only() {
     let ctx = context();
     let folder = temporary_folder("info-avi");
@@ -2299,6 +2336,39 @@ fn save_as_asks_where_starting_beside_the_original_and_cancelling_saves_nothing(
         !folder.join("clip (trimmed).mp4").exists(),
         "nothing beside it"
     );
+}
+
+#[test]
+fn save_as_never_replaces_a_file_windows_didnt_ask_about() {
+    let ctx = context();
+    let folder = folder_of_videos("trim-save-over", &["clip.mp4"]);
+    let there = folder.join("best.mkv.mp4");
+    std::fs::write(&there, b"someone's").unwrap();
+    let mut viewer = trimmer_on(&ctx, &folder.join("clip.mp4"));
+    viewer.set_trim_end(seconds(1.0));
+
+    // Windows' Save window asks about best.mkv, which isn't there, so it asks nothing.
+    viewer.pick_trim_target = |suggested| Some(suggested.with_file_name("best.mkv"));
+    viewer.save_trim_as(&ctx);
+    wait_up_to(
+        &ctx,
+        &mut viewer,
+        Duration::from_secs(60),
+        "any save",
+        |viewer| !viewer.is_saving_trim(),
+    );
+    assert_eq!(std::fs::read(&there).unwrap(), b"someone's");
+    let problem = viewer.trim.as_ref().unwrap().problem.clone();
+    assert_eq!(
+        problem.as_deref(),
+        Some("There's already a file called best.mkv.mp4 there. Choose another name.")
+    );
+
+    // It did ask about this one, and was told to replace it.
+    viewer.pick_trim_target = |suggested| Some(suggested.with_file_name("best.mkv.mp4"));
+    viewer.save_trim_as(&ctx);
+    assert_eq!(wait_for_save(&ctx, &mut viewer), there);
+    assert!(std::fs::read(&there).unwrap() != b"someone's");
 }
 
 #[test]
@@ -3667,6 +3737,45 @@ fn closing_the_panel_or_going_full_screen_partway_through_a_change_still_opens_t
 }
 
 #[test]
+fn a_change_that_fails_after_the_panel_closes_leaves_the_file_and_says_why() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    let ctx = context();
+    let folder = folder_of_videos("info-fails", &["clip.mp4"]);
+    let path = folder.join("clip.mp4");
+    let before = std::fs::read(&path).unwrap();
+    let mut viewer = opened(&ctx, &path);
+    viewer.toggle_info();
+    wait_for_details(&ctx, &mut viewer);
+    // Another program reading the file, which keeps it from being replaced.
+    let reader = std::fs::File::options()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(&path)
+        .unwrap();
+    viewer.change_tags(
+        &ctx,
+        bareclip_media::TagChanges {
+            artist: Some("Somebody".to_owned()),
+            creation_time: None,
+        },
+    );
+    viewer.toggle_info();
+    wait_for(&ctx, &mut viewer, "the file to come back", |viewer| {
+        viewer.file.is_some() && !viewer.is_rewriting()
+    });
+    settle(&ctx, &mut viewer);
+    drop(reader);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    let notice = viewer.notice.as_deref().unwrap_or_default();
+    assert!(
+        notice.contains("couldn't take the file's place"),
+        "{notice}"
+    );
+}
+
+#[test]
 fn the_trimmers_more_sets_the_ends_at_the_playhead_and_resets_them() {
     let ctx = context();
     let mut viewer = trimmer_on(&ctx, video());
@@ -4136,6 +4245,246 @@ fn renaming_while_trimming_keeps_the_trim_but_waits_for_a_save() {
         Some(info::TRIM_SAVING)
     );
     assert!(viewer.is_trimming());
+}
+
+#[test]
+fn changing_a_tag_while_trimming_leaves_the_trim_and_its_line_alone() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    screen_camera::SCREEN.set([1280, 720]);
+    let ctx = context();
+    let folder = folder_of_videos("trim-tags", &["clip.mp4"]);
+    let path = folder.join("clip.mp4");
+    let mut viewer = trimmer_on(&ctx, &path);
+    viewer.toggle_info();
+    wait_for_details(&ctx, &mut viewer);
+    viewer.set_trim_start(seconds(1.0));
+    viewer.set_trim_end(seconds(3.0));
+    viewer.seek(seconds(2.0));
+    let (kept, length, at) = (viewer.trim_range(), viewer.duration(), viewer.position());
+    let handles = |viewer: &mut Viewer| {
+        let nodes = named(&ctx, viewer);
+        ["Trim start", "Trim end"].map(|name| rect_of(&nodes, name))
+    };
+    let drawn = handles(&mut viewer);
+
+    // Another program reading the file, which keeps the change waiting for a while.
+    let reader = std::fs::File::options()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(&path)
+        .unwrap();
+    viewer.change_tags(
+        &ctx,
+        bareclip_media::TagChanges {
+            artist: Some("Somebody".to_owned()),
+            creation_time: None,
+        },
+    );
+    assert!(viewer.file.is_none(), "the file is let go");
+    assert_eq!((viewer.duration(), viewer.position()), (length, at));
+    for key in [Key::OpenBracket, Key::CloseBracket] {
+        frame(&ctx, &mut viewer, press(key));
+        assert_eq!(viewer.trim_range(), kept, "{key:?}");
+    }
+    assert_eq!(handles(&mut viewer), drawn, "the line is drawn as it was");
+    viewer.reset_trim();
+    let whole = viewer.trim_range().unwrap();
+    assert_eq!((whole.start, whole.end), (Ticks(0), length), "Reset");
+    assert!(viewer.file.is_none(), "it was let go all along");
+
+    drop(reader);
+    wait_for(&ctx, &mut viewer, "the file to come back", |viewer| {
+        !viewer.is_rewriting()
+    });
+    assert_eq!(viewer.trim_range(), Some(whole), "it is as it was left");
+}
+
+/// A folder with ten minutes of plain sound in it, big enough to be caught partway through
+/// being copied.
+fn folder_with_long_sound(name: &str) -> (PathBuf, PathBuf) {
+    let folder = temporary_folder(name);
+    let path = folder.join("long.mka");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=600"])
+        .args(["-c:a", "pcm_s16le"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    (folder, path)
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn wait_for_files(folder: &Path, count: usize) {
+    let started = Instant::now();
+    while names_in(folder).len() < count {
+        assert!(started.elapsed() < Duration::from_secs(10), "no copy began");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn closing_partway_through_a_tag_change_leaves_only_the_original() {
+    let ctx = context();
+    let (folder, path) = folder_with_long_sound("close-tags");
+    let before = std::fs::read(&path).unwrap();
+    let mut viewer = opened(&ctx, &path);
+    viewer.toggle_info();
+    viewer.change_tags(
+        &ctx,
+        bareclip_media::TagChanges {
+            artist: Some("Somebody".to_owned()),
+            creation_time: None,
+        },
+    );
+    wait_for_files(&folder, 2);
+    viewer.closing(None);
+    assert_eq!(names_in(&folder), ["long.mka"]);
+    assert!(
+        std::fs::read(&path).unwrap() == before,
+        "the file is as it was"
+    );
+}
+
+#[test]
+fn closing_partway_through_a_trim_leaves_no_part_of_it() {
+    let ctx = context();
+    for cancelled_first in [false, true] {
+        let (folder, path) = folder_with_long_sound(&format!("close-trim-{cancelled_first}"));
+        let mut viewer = trimmer_on(&ctx, &path);
+        viewer.save_trim(&ctx, None);
+        wait_for_files(&folder, 2);
+        if cancelled_first {
+            viewer.close_trimmer();
+        }
+        viewer.closing(None);
+        assert_eq!(
+            names_in(&folder),
+            ["long.mka"],
+            "trimmer closed first: {cancelled_first}"
+        );
+    }
+}
+
+#[test]
+fn closing_while_the_copy_takes_the_files_place_waits_for_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    let ctx = context();
+    let folder = folder_of_videos("close-swap", &["clip.mp4"]);
+    let path = folder.join("clip.mp4");
+    let modified = crate::file_ops::from_local(DateTime::parse("2020-02-02 11:00").unwrap());
+    crate::file_ops::set_file_times(&path, None, modified).unwrap();
+    let mut viewer = opened(&ctx, &path);
+    viewer.toggle_info();
+    let reader = std::fs::File::options()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(&path)
+        .unwrap();
+    viewer.change_tags(
+        &ctx,
+        bareclip_media::TagChanges {
+            artist: Some("Somebody".to_owned()),
+            creation_time: None,
+        },
+    );
+    // Writing the copy is over in a moment, and then the swap waits for the other program.
+    thread::sleep(Duration::from_millis(700));
+    let let_go = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        drop(reader);
+    });
+    viewer.closing(None);
+    let_go.join().unwrap();
+    assert_eq!(names_in(&folder), ["clip.mp4"]);
+    let details = bareclip_media::read_details(&path).unwrap();
+    assert_eq!(details.tag("artist"), Some("Somebody"));
+    assert_eq!(
+        crate::file_ops::file_times(&path).unwrap().1,
+        modified.unwrap(),
+        "the change was finished, down to the date"
+    );
+}
+
+#[test]
+fn closing_gives_up_on_a_stuck_copy_but_never_on_a_swap() {
+    let mut viewer = Viewer::new(&context(), false);
+    let mut write = |work: Box<dyn FnOnce(&AtomicBool) + Send>| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let thread = thread::spawn(move || work(&stop));
+        viewer.keep_writer(Writer { cancel, thread });
+    };
+    // A copy held up by a drive that has stopped answering.
+    let (let_go, stuck) = mpsc::channel::<()>();
+    write(Box::new(move |_| {
+        let _ = stuck.recv();
+    }));
+    let started = Instant::now();
+    viewer.closing(None);
+    let waited = started.elapsed();
+    assert!(
+        waited >= STOP_WRITING_WITHIN && waited < STOP_WRITING_WITHIN * 2,
+        "{waited:?}"
+    );
+    drop(let_go);
+
+    // A swap that takes longer than that.
+    let swapping = viewer.swapping.clone();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let (begun, has_begun) = mpsc::channel();
+    let done = swapped.clone();
+    let thread = thread::spawn(move || {
+        let _swapping = swapping.lock();
+        begun.send(()).unwrap();
+        thread::sleep(STOP_WRITING_WITHIN + Duration::from_millis(500));
+        done.store(true, Ordering::Relaxed);
+    });
+    viewer.keep_writer(Writer {
+        cancel: Arc::default(),
+        thread,
+    });
+    has_begun.recv().unwrap();
+    viewer.closing(None);
+    assert!(swapped.load(Ordering::Relaxed), "the swap was over first");
+}
+
+#[test]
+fn a_change_cancelled_before_its_swap_leaves_the_file_alone() {
+    let ctx = context();
+    let folder = folder_of_videos("close-before-swap", &["clip.mp4"]);
+    let path = folder.join("clip.mp4");
+    let before = std::fs::read(&path).unwrap();
+    let mut viewer = opened(&ctx, &path);
+    viewer.toggle_info();
+    let swapping = viewer.swapping.clone();
+    let held = swapping.lock().unwrap();
+    viewer.change_tags(
+        &ctx,
+        bareclip_media::TagChanges {
+            artist: Some("Somebody".to_owned()),
+            creation_time: None,
+        },
+    );
+    // Long enough for the whole copy to be written and to wait for its turn to swap.
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(names_in(&folder).len(), 2, "the copy is ready");
+    viewer.writers[0].cancel.store(true, Ordering::Relaxed);
+    drop(held);
+    viewer.closing(None);
+    assert_eq!(names_in(&folder), ["clip.mp4"]);
+    assert!(std::fs::read(&path).unwrap() == before);
 }
 
 /// Where the info card is, from its Copy path button's line down to the screen readers' view.

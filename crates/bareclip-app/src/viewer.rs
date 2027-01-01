@@ -10,7 +10,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
@@ -107,6 +107,9 @@ const LOCKUP_WIDTH: f32 = 520.0;
 const WHEEL_NOTCH: f32 = 50.0;
 /// How long the note about a saved picture stays.
 const SAVED_NOTE_FOR: Duration = Duration::from_secs(8);
+/// How long closing waits for files being written to stop, which is less than Windows takes to
+/// call a window not responding.
+const STOP_WRITING_WITHIN: Duration = Duration::from_secs(3);
 
 /// The one clip on the player's timeline.
 const MEDIA: MediaId = MediaId(1);
@@ -155,8 +158,15 @@ impl Drop for OpenFile {
 /// A file the player let go of, and how to carry on with it.
 pub(super) struct Released {
     pub path: PathBuf,
+    pub length: Ticks,
     pub at: Ticks,
     pub playing: bool,
+}
+
+/// A thread writing a file beside the user's, which cleans up after itself when cancelled.
+pub(super) struct Writer {
+    pub cancel: Arc<AtomicBool>,
+    pub thread: thread::JoinHandle<()>,
 }
 
 /// A file that couldn't be opened, and why.
@@ -236,6 +246,11 @@ pub struct Viewer {
     editor_prefix: String,
     /// A clip to open in an editor this window becomes, because none was open.
     become_editor: Option<crate::handoff::Handed>,
+    /// The tag changes and trims being written, for closing to stop.
+    writers: Vec<Writer>,
+    /// Held while a changed copy takes its file's place. Ending the app partway through could
+    /// leave the file under another name.
+    swapping: Arc<Mutex<()>>,
 }
 
 impl Viewer {
@@ -284,6 +299,8 @@ impl Viewer {
             trim: None,
             editor_prefix: crate::handoff::PIPE_PREFIX.to_owned(),
             become_editor: None,
+            writers: Vec::new(),
+            swapping: Arc::default(),
         }
     }
 
@@ -307,7 +324,7 @@ impl Viewer {
         self.settings.window
     }
 
-    /// Keeps where the window is as it closes, for the next run.
+    /// Keeps where the window is as it closes, for the next run, and stops what is being written.
     pub fn closing(&mut self, place: Option<WindowPlace>) {
         let place = match self.before_full_screen {
             Some((_, before)) if self.full_screen => before,
@@ -317,6 +334,31 @@ impl Viewer {
             self.settings.window = Some(place);
         }
         self.save_settings();
+        self.stop_writing();
+    }
+
+    /// Remembers a file being written, for closing to stop.
+    fn keep_writer(&mut self, writer: Writer) {
+        self.writers.retain(|writer| !writer.thread.is_finished());
+        self.writers.push(writer);
+    }
+
+    /// Cancels every file being written and waits for each to clean up after itself, but not for
+    /// long: a drive that has stopped answering can hold one up, and only an unfinished copy is
+    /// left then.
+    fn stop_writing(&mut self) {
+        for writer in &self.writers {
+            writer.cancel.store(true, Ordering::Relaxed);
+        }
+        let started = Instant::now();
+        while self.writers.iter().any(|w| !w.thread.is_finished())
+            && started.elapsed() < STOP_WRITING_WITHIN
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // A swap under way is always waited for, and takes seconds at worst. None can start after
+        // this, because each looks at its cancel once it holds the lock.
+        drop(self.swapping.lock());
     }
 
     fn save_settings(&mut self) {
@@ -437,6 +479,7 @@ impl Viewer {
     pub(super) fn release_file(&mut self) -> Option<Released> {
         let released = Released {
             path: self.file.as_ref()?.info.path.clone(),
+            length: self.duration(),
             at: self.position(),
             playing: self.is_playing(),
         };
@@ -536,10 +579,15 @@ impl Viewer {
         }
     }
 
+    /// The file let go of while its tags are changed, which still counts as the one showing.
+    fn let_go(&self) -> Option<&Released> {
+        self.info.as_ref().and_then(info::InfoPanel::let_go)
+    }
+
     /// Where the playhead is in the file, which differs from the timeline's time at other speeds.
     pub fn position(&self) -> Ticks {
         let Some(file) = &self.file else {
-            return Ticks(0);
+            return self.let_go().map_or(Ticks(0), |released| released.at);
         };
         let clip = file.clip();
         clip.source_at(self.preview.position(file.tracks.played_videos()))
@@ -550,7 +598,9 @@ impl Viewer {
     pub fn duration(&self) -> Ticks {
         self.file
             .as_ref()
-            .map_or(Ticks(0), |file| file.info.duration)
+            .map(|file| file.info.duration)
+            .or(self.let_go().map(|released| released.length))
+            .unwrap_or(Ticks(0))
     }
 
     /// Moves the playhead to a moment in the file.

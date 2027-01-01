@@ -28,7 +28,7 @@ use eframe::egui::{
 };
 
 use super::{
-    Viewer,
+    Viewer, Writer,
     bars::Flyout,
     note::{Note, NotePress},
     pill::{self, PILL_HEIGHT, PILL_RADIUS, raised_card},
@@ -284,8 +284,12 @@ impl Viewer {
         self.frame_start(Ticks(end.0 - self.frame_length().0 / 2))
     }
 
-    /// Moves the start handle to the frame showing at a moment, never past the end.
+    /// Moves the start handle to the frame showing at a moment, never past the end. The handles
+    /// stay put while the file is let go to change it, when there are no frames to land on.
     pub fn set_trim_start(&mut self, time: Ticks) {
+        if self.file.is_none() {
+            return;
+        }
         let snapped = self.frame_start(time.max(Ticks(0)));
         let least = self.frame_length();
         if let Some(trimmer) = &mut self.trim {
@@ -296,6 +300,9 @@ impl Viewer {
     /// Moves the end handle to just after the frame showing at a moment, never before the
     /// start.
     pub fn set_trim_end(&mut self, time: Ticks) {
+        if self.file.is_none() {
+            return;
+        }
         let snapped = self.frame_end(time.min(self.duration()));
         let least = self.frame_length();
         let duration = self.duration();
@@ -385,7 +392,7 @@ impl Viewer {
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
         let (shown, stop, repaint) = (progress.clone(), cancel.clone(), ctx.clone());
-        thread::spawn(move || {
+        let thread = thread::spawn(move || {
             let report = |share: f32| {
                 shown.store((share.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
                 repaint.request_repaint();
@@ -435,6 +442,10 @@ impl Viewer {
                 },
             ));
             repaint.request_repaint();
+        });
+        self.keep_writer(Writer {
+            cancel: cancel.clone(),
+            thread,
         });
         if let Some(trimmer) = &mut self.trim {
             trimmer.problem = None;
@@ -593,15 +604,28 @@ impl Viewer {
     }
 
     /// Asks where to save the kept stretch, in Windows' Save window, starting in the file's
-    /// folder with `<name> (trimmed).<ext>`, then saves it there.
+    /// folder with `<name> (trimmed).<ext>`, then saves it there. That window asks before
+    /// replacing a file, but only about the name as it was picked, so a file already called what
+    /// that becomes with the trim's own extension is left alone.
     pub fn save_trim_as(&mut self, ctx: &egui::Context) {
         let Some(file) = &self.file else {
             return;
         };
         let suggested = copy_name(&file.info.path, file.is_sound());
-        if let Some(chosen) = (self.pick_trim_target)(&suggested) {
-            self.save_trim(ctx, Some(with_extension_of(chosen, &suggested)));
+        let Some(chosen) = (self.pick_trim_target)(&suggested) else {
+            return;
+        };
+        let target = with_extension_of(chosen.clone(), &suggested);
+        if target != chosen && target.exists() {
+            let name = target.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(trimmer) = &mut self.trim {
+                trimmer.problem = Some(format!(
+                    "There's already a file called {name} there. Choose another name."
+                ));
+            }
+            return;
         }
+        self.save_trim(ctx, Some(target));
     }
 
     /// The bottom while trimming: a pill holding play, the volume, the start time, the line

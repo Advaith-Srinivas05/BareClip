@@ -444,7 +444,11 @@ impl eframe::App for Shell {
                     editor.remember_window(place);
                 }
             }
-            Face::Viewer(viewer) => viewer.closing(place),
+            Face::Viewer(viewer) => {
+                // Closing can take a moment, and a file opened meanwhile needs another window.
+                self.inbox.stop();
+                viewer.closing(place);
+            }
             Face::Empty => {}
         }
     }

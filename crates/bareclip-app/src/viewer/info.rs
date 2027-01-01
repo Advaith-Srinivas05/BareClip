@@ -20,7 +20,7 @@ use eframe::egui::{
     self, Align, FontId, Key, Layout, Rect, RichText, Sense, Stroke, UiBuilder, pos2, vec2,
 };
 
-use super::{Released, Viewer};
+use super::{Released, Viewer, Writer};
 use crate::{
     components::{self, ActionButton, DateTime, IconButton, Kind},
     file_ops, fonts, icons, text,
@@ -106,6 +106,11 @@ impl InfoPanel {
         self.rewrite.is_some()
     }
 
+    /// The file let go of while it is being changed.
+    pub(super) fn let_go(&self) -> Option<&Released> {
+        self.rewrite.as_ref().map(|rewrite| &rewrite.released)
+    }
+
     /// Whether a box in the panel is being typed into.
     pub fn is_typing(&self) -> bool {
         self.editing.is_some()
@@ -131,6 +136,13 @@ pub fn read_creation_time(text: &str) -> Option<SystemTime> {
     let trimmed = text.trim().trim_end_matches('Z');
     let whole = trimmed.split('.').next()?;
     file_ops::from_utc(DateTime::parse(whole)?)
+}
+
+/// Whether a file gives back the creation time it was asked to hold, or none if that was empty.
+fn holds_creation_time(path: &Path, asked: &str) -> bool {
+    bareclip_media::read_details(path).is_ok_and(|details| {
+        details.tag("creation_time").and_then(read_creation_time) == read_creation_time(asked)
+    })
 }
 
 impl Editing {
@@ -285,14 +297,15 @@ impl Viewer {
         let progress = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
-        let (source, shown, stop, repaint) = (
+        let (source, shown, stop, repaint, swapping) = (
             released.path.clone(),
             progress.clone(),
             cancel.clone(),
             ctx.clone(),
+            self.swapping.clone(),
         );
-        thread::spawn(move || {
-            let result =
+        let thread = thread::spawn(move || {
+            let written =
                 bareclip_media::write_with_tags(&source, &copy, &changes, &stop, |share| {
                     shown.store((share * 1000.0) as u32, Ordering::Relaxed);
                     repaint.request_repaint();
@@ -302,18 +315,52 @@ impl Viewer {
                     error => format!("The file couldn't be changed. {error}"),
                 })
                 .and_then(|()| {
-                    file_ops::swap_in(&source, &copy).map_err(|error| {
+                    // Some kinds of file turn a date they have no room for into another one, or
+                    // leave it out.
+                    let held = changes
+                        .creation_time
+                        .as_deref()
+                        .is_none_or(|asked| holds_creation_time(&copy, asked));
+                    held.then_some(()).ok_or_else(|| {
                         let _ = std::fs::remove_file(&copy);
-                        format!("The changed copy couldn't take the file's place. {error}")
+                        "This kind of file can't hold that creation time, so nothing was changed."
+                            .to_owned()
                     })
-                })
+                });
+            // A large copy takes a while to reach the drive, so that is over with before the
+            // swap, which closing has to wait for. The swap says if it can't be done.
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&copy)
+                .and_then(|copy| copy.sync_all());
+            let _swapping = swapping.lock();
+            let result = written
                 .and_then(|()| {
+                    if stop.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_file(&copy);
+                        return Err("Cancelled.".to_owned());
+                    }
+                    file_ops::swap_in(&source, &copy)
+                })
+                .and_then(|left| {
                     // The rewrite is not a change anyone made to the video, so it keeps its date.
-                    file_ops::set_file_times(&source, None, modified)
-                        .map_err(|error| format!("The Modified date couldn't be put back. {error}"))
+                    file_ops::set_file_times(&source, None, modified).map_err(|error| {
+                        format!("The Modified date couldn't be put back. {error}")
+                    })?;
+                    left.map_or(Ok(()), |old| {
+                        Err(format!(
+                            "The change is saved, but the file from before it couldn't be \
+                             removed. It is {}.",
+                            old.display()
+                        ))
+                    })
                 });
             let _ = sender.send(result);
             repaint.request_repaint();
+        });
+        self.keep_writer(Writer {
+            cancel: cancel.clone(),
+            thread,
         });
         if let Some(info) = &mut self.info {
             info.rewrite = Some(Rewrite {
@@ -342,11 +389,12 @@ impl Viewer {
             return;
         };
         info.read_for = None;
-        if let Err(problem) = result {
-            info.problem = Some(problem);
-        }
         let released = rewrite.released;
         self.reopen(ctx, &released.path, released.at, released.playing);
+        // After opening, which clears the note a closed panel's problem goes in.
+        if let Err(problem) = result {
+            self.set_info_problem(problem);
+        }
     }
 
     #[cfg(test)]
