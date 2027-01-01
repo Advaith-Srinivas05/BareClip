@@ -2086,11 +2086,7 @@ fn a_creation_time_the_file_cant_hold_is_refused_and_nothing_is_written() {
         .status()
         .unwrap();
     assert!(status.success());
-    for (path, typed) in [
-        (&mp4, "1965-06-01 12:00"),
-        (&mp4, "2045-06-01 12:00"),
-        (&mkv, "1965-06-01 12:00"),
-    ] {
+    for (path, typed) in [(&mp4, "2045-06-01 12:00"), (&mkv, "1965-06-01 12:00")] {
         let before = std::fs::read(path).unwrap();
         let mut viewer = opened(&ctx, path);
         viewer.toggle_info();
@@ -2108,6 +2104,19 @@ fn a_creation_time_the_file_cant_hold_is_refused_and_nothing_is_written() {
         );
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "{what}");
     }
+
+    // An MP4 counts from 1904, so this fits in one.
+    let mut viewer = opened(&ctx, &mp4);
+    viewer.toggle_info();
+    wait_for_details(&ctx, &mut viewer);
+    type_text(&ctx, &mut viewer, info::MADE_LABEL, "1965-06-01 12:00");
+    wait_for(&ctx, &mut viewer, "the rewrite", |viewer| {
+        !viewer.is_rewriting()
+    });
+    assert_eq!(viewer.info.as_ref().unwrap().problem, None);
+    let details = bareclip_media::read_details(&mp4).unwrap();
+    let made = details.tag("creation_time").unwrap();
+    assert!(made.starts_with("1965-06-01T"), "{made}");
 }
 
 #[test]

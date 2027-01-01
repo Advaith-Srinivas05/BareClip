@@ -208,7 +208,7 @@ fn a_swap_that_fails_keeps_the_original_whatever_state_windows_leaves() {
 fn an_original_that_cant_be_put_back_is_kept_with_the_copy_and_both_are_named() {
     use std::os::windows::fs::OpenOptionsExt;
     let (folder, original, copy) = ready_to_swap("swap-stuck");
-    let old = old_path_for(&original, 1);
+    let old = beside(&original, "old", 1);
     let holding = std::cell::RefCell::new(None);
     let problem = swap_in_with(&original, &copy, |original, _, old| {
         std::fs::rename(original, old).unwrap();
@@ -259,12 +259,24 @@ fn a_file_another_program_holds_stays_as_it_was() {
 #[test]
 fn a_file_left_by_an_earlier_failed_swap_is_not_overwritten() {
     let (folder, original, copy) = ready_to_swap("swap-again");
-    let earlier = old_path_for(&original, 1);
+    let earlier = beside(&original, "old", 1);
     std::fs::write(&earlier, b"the only one").unwrap();
     assert_eq!(swap_in(&original, &copy), Ok(None));
     assert_eq!(std::fs::read(&original).unwrap(), b"new");
     assert_eq!(std::fs::read(&earlier).unwrap(), b"the only one");
     assert_eq!(names_in(&folder).len(), 2, "and nothing new is left");
+}
+
+#[test]
+fn a_copy_left_by_an_earlier_failed_swap_is_not_written_over() {
+    let (folder, original, left) = ready_to_swap("copy-again");
+    let copy = copy_path_for(&original);
+    assert_ne!(copy, left);
+    std::fs::write(&copy, b"newer").unwrap();
+    assert_eq!(swap_in(&original, &copy), Ok(None));
+    assert_eq!(std::fs::read(&original).unwrap(), b"newer");
+    assert_eq!(std::fs::read(&left).unwrap(), b"new");
+    assert_eq!(names_in(&folder).len(), 2, "and nothing else is left");
 }
 
 #[test]
@@ -282,7 +294,7 @@ fn an_original_that_cant_be_removed_after_the_swap_is_named() {
         *holding.borrow_mut() = Some(reader.unwrap());
         Ok(())
     });
-    assert_eq!(left, Ok(Some(old_path_for(&original, 1))));
+    assert_eq!(left, Ok(Some(beside(&original, "old", 1))));
     assert_eq!(std::fs::read(&original).unwrap(), b"new");
 }
 

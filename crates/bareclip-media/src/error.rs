@@ -19,6 +19,8 @@ pub enum MediaError {
     TagsLost(Vec<String>),
     /// The file's name, or a folder's on the way to it, isn't valid Unicode.
     BrokenName,
+    /// Why a file's tags can't be changed.
+    CannotChangeTags(&'static str),
     Cancelled,
 }
 
@@ -41,6 +43,7 @@ impl fmt::Display for MediaError {
                 "Dead space can't be written for this video's format. Remove the gaps to export it.",
             ),
             Self::Render(reason) => f.write_str(reason),
+            Self::CannotChangeTags(reason) => f.write_str(reason),
             Self::TagsLost(names) => write!(
                 f,
                 "Other details in it would be lost: {}.",

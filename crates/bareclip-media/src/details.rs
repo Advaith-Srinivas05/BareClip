@@ -193,12 +193,20 @@ pub fn read_details(path: &Path) -> Result<MediaDetails, MediaError> {
             _ => {}
         }
     }
-    let tags = tags::entries(&input.metadata())
+    let mut tags: Vec<(String, String)> = tags::entries(&input.metadata())
         .map(|(key, value)| {
             let shown = |text: &CStr| text.to_string_lossy().into_owned();
             (shown(key), shown(value))
         })
         .collect();
+    if input.format().name().contains("mp4")
+        && let Some(made) = boxes::creation_time(path)
+        && let Some((_, value)) = tags.iter_mut().find(|(key, _)| key == "creation_time")
+    {
+        // A file that keeps the time twice gives both, its header's first.
+        let others = value.find(';').map_or("", |end| &value[end..]);
+        *value = format!("{made}{others}");
+    }
     Ok(MediaDetails {
         container,
         duration,
@@ -264,21 +272,19 @@ pub fn write_with_tags(
     crate::init()?;
     let muxer = guess_muxer(source)?;
     let in_boxes = matches!(muxer.as_str(), "mp4" | "mov" | "ipod");
-    let refuse_if_any = |lost: Vec<String>| {
+    let result = if in_boxes {
+        let quicktime = muxer == "mov";
+        boxes::copy_with_tags(source, copy, changes, quicktime, cancel, &mut progress)
+    } else {
+        copy_with_tags(source, copy, changes, cancel, &mut progress)
+    }
+    .and_then(|()| {
+        let lost = lost_tags(source, copy, changes)?;
         if lost.is_empty() {
             Ok(())
         } else {
             Err(MediaError::TagsLost(lost))
         }
-    };
-    if in_boxes {
-        refuse_if_any(boxes::track_tags(source)?)?;
-    }
-    let result = copy_with_tags(source, copy, changes, cancel, &mut progress).and_then(|()| {
-        if in_boxes {
-            boxes::carry_tags(source, copy, changes, muxer == "mov")?;
-        }
-        refuse_if_any(lost_tags(source, copy, changes)?)
     });
     if result.is_err() {
         let _ = std::fs::remove_file(copy);
@@ -338,13 +344,6 @@ fn copy_with_tags(
         tags::set_title(&mut added, title);
     }
     let mut metadata = tags::copy_of(&input.metadata(), |_| true);
-    // An MP4 that keeps this twice gives both in one value, which the muxer can't read.
-    if let Some((first, _)) = tags::tag(&input.metadata(), "creation_time")
-        .as_deref()
-        .and_then(|times| times.split_once(';'))
-    {
-        metadata.set("creation_time", first);
-    }
     if let Some(artist) = &changes.artist {
         set_or_remove(&mut metadata, "artist", artist);
     }
@@ -389,8 +388,9 @@ fn copy_with_tags(
     Ok(())
 }
 
-/// Every tag of a file, each with the stream it is on, or none for the file's own. Streams
-/// FFmpeg hides are left out and not counted, as they are in a copy.
+/// Every tag of a file, each with the stream it is on, or none for the file's own, and what else
+/// each stream says about its picture or sound. Streams FFmpeg hides are left out and not
+/// counted, as they are in a copy.
 fn all_tags(path: &Path) -> Result<Vec<(Option<usize>, String, String)>, MediaError> {
     let input = crate::open::input(path)?;
     let mut tags = Vec::new();
@@ -407,10 +407,45 @@ fn all_tags(path: &Path) -> Result<Vec<(Option<usize>, String, String)>, MediaEr
         // SAFETY: the stream is live, and `discard` is a plain field.
         unsafe { (*stream.as_ptr()).discard != ffi::AVDiscard::AVDISCARD_ALL }
     });
+    let mut details = Vec::new();
     for (place, stream) in shown.enumerate() {
         add(Some(place), stream.metadata());
+        for (name, value) in stream_details(&stream) {
+            details.push((Some(place), name, value));
+        }
     }
+    tags.append(&mut details);
     Ok(tags)
+}
+
+/// What a stream holds apart from its packets and tags: its cover, if it is one, and side data
+/// such as which way up a picture goes or how a 360-degree one is laid out.
+fn stream_details(stream: &format::stream::Stream) -> Vec<(String, String)> {
+    let mut details = Vec::new();
+    // SAFETY: the stream is live, its cover and side data belong to it, and each comes with its
+    // own length, checked to be there before it is read.
+    unsafe {
+        let raw = &*stream.as_ptr();
+        let read = |data: *const u8, length: usize| {
+            if data.is_null() {
+                String::new()
+            } else {
+                format!("{:?}", std::slice::from_raw_parts(data, length))
+            }
+        };
+        if raw.disposition & ffi::AV_DISPOSITION_ATTACHED_PIC != 0 {
+            let cover = &raw.attached_pic;
+            let value = read(cover.data, cover.size.max(0) as usize);
+            details.push(("cover picture".to_owned(), value));
+        }
+        let parameters = &*raw.codecpar;
+        for place in 0..parameters.nb_coded_side_data.max(0) as usize {
+            let side = &*parameters.coded_side_data.add(place);
+            let name = text_of(ffi::av_packet_side_data_name(side.type_)).unwrap_or_default();
+            details.push((name.to_lowercase(), read(side.data, side.size)));
+        }
+    }
+    details
 }
 
 /// The names of the source's tags that the copy doesn't have, or has with another value, apart
@@ -423,8 +458,7 @@ fn lost_tags(source: &Path, copy: &Path, changes: &TagChanges) -> Result<Vec<Str
             let (stream, key, _) = tag;
             let expected = match key.as_str() {
                 "encoder" | "major_brand" | "minor_version" | "compatible_brands" => true,
-                // MP4 and MOV streams take the file's time, and Matroska measures each stream.
-                "creation_time" if stream.is_some() => true,
+                // Matroska's muxer measures each stream.
                 "duration" => stream.is_some(),
                 "creation_time" => changes.creation_time.is_some(),
                 // MP4 gives a tag that names its language a second time, such as `artist-eng`.

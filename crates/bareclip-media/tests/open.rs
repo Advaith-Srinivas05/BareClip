@@ -220,14 +220,24 @@ fn a_list_of_other_files_is_refused_everywhere_whatever_it_is_named() {
         }
     }
 
-    let tagged = write_with_tags(
-        &folder.join("dash.mp4"),
-        &folder.join("tagged.mp4"),
-        &TagChanges::default(),
-        &go,
-        |_| {},
+    // MP4s are read without FFmpeg when their tags change, so each way needs its own list.
+    std::fs::copy(folder.join("dash.mp4"), folder.join("dash.mkv")).expect("the list is copied");
+    let write = |name: &str| {
+        write_with_tags(
+            &folder.join(name),
+            &folder.join("tagged").with_extension(&name[5..]),
+            &TagChanges::default(),
+            &go,
+            |_| {},
+        )
+    };
+    let in_boxes = write("dash.mp4");
+    assert!(
+        matches!(in_boxes, Err(MediaError::CannotChangeTags(_))),
+        "{in_boxes:?}"
     );
-    assert!(matches!(tagged, Err(MediaError::UnknownKind)), "{tagged:?}");
+    let other = write("dash.mkv");
+    assert!(matches!(other, Err(MediaError::UnknownKind)), "{other:?}");
 }
 
 /// Such a name can't be given to FFmpeg, so the file is opened another way.

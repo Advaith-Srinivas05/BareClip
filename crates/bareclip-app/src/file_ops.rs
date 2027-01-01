@@ -315,6 +315,10 @@ pub fn swap_in(original: &Path, copy: &Path) -> Result<Option<PathBuf>, String> 
     })
 }
 
+fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// `replace` puts the second file in place of the first, which it moves to the third name, or
 /// gives Windows' error.
 fn swap_in_with(
@@ -322,13 +326,8 @@ fn swap_in_with(
     copy: &Path,
     replace: impl Fn(&Path, &Path, &Path) -> Result<(), u32>,
 ) -> Result<Option<PathBuf>, String> {
-    let is_there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-    // Without a name for the original to wait under, Windows can fail with it already gone. A
-    // file from an earlier failure may be the only one left, so its name isn't used again.
-    let old = (1..)
-        .map(|count| old_path_for(original, count))
-        .find(|old| !is_there(old))
-        .unwrap_or_default();
+    // Without a name for the original to wait under, Windows can fail with it already gone.
+    let old = unused_beside(original, "old");
     // The copy has to be on the drive itself before the original goes.
     let swapped = std::fs::File::options()
         .write(true)
@@ -477,23 +476,24 @@ pub fn open_default_apps() {
 /// Where a rewritten copy of a file goes while it is made: beside it, so swapping it in is
 /// instant, with its own kind's extension so it is written the same way.
 pub fn copy_path_for(path: &Path) -> PathBuf {
-    let stem = path
-        .file_stem()
-        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-    let name = match path.extension() {
-        Some(extension) => format!("~{stem}.bareclip-copy.{}", extension.to_string_lossy()),
-        None => format!("~{stem}.bareclip-copy"),
-    };
-    path.with_file_name(name)
+    unused_beside(path, "copy")
 }
 
-/// Where the original waits while a copy takes its place.
-fn old_path_for(path: &Path, count: u32) -> PathBuf {
+/// A name beside a file that nothing has. A file from an earlier failure may be the only one
+/// left, so its name isn't used again.
+fn unused_beside(path: &Path, what: &str) -> PathBuf {
+    (1..)
+        .map(|count| beside(path, what, count))
+        .find(|name| !is_there(name))
+        .unwrap_or_default()
+}
+
+fn beside(path: &Path, what: &str, count: u32) -> PathBuf {
     let mut name = std::ffi::OsString::from("~");
     name.push(path.file_stem().unwrap_or_default());
     name.push(match count {
-        1 => ".bareclip-old".to_owned(),
-        _ => format!(".bareclip-old-{count}"),
+        1 => format!(".bareclip-{what}"),
+        _ => format!(".bareclip-{what}-{count}"),
     });
     if let Some(extension) = path.extension() {
         name.push(".");
