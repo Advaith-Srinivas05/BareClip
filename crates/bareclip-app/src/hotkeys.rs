@@ -360,6 +360,8 @@ impl Drop for RecordingKeys {
 /// Keeps every window of the interface's thread out of screen captures, or lets them back in.
 /// Windows made later, such as the recording overlay, need this again once they exist.
 pub fn hide_from_captures(hidden: bool) {
+    #[cfg(test)]
+    HIDDEN.set(hidden);
     unsafe extern "system" fn each(window: HWND, affinity: LPARAM) -> i32 {
         // SAFETY: the window belongs to this thread and is live during the enumeration.
         unsafe {
@@ -376,6 +378,12 @@ pub fn hide_from_captures(hidden: bool) {
     unsafe {
         EnumThreadWindows(GetCurrentThreadId(), Some(each), affinity as LPARAM);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this test's thread last asked for, since it has no windows to hide.
+    pub static HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

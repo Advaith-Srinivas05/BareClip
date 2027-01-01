@@ -57,8 +57,11 @@ const GRIP_WIDTH: f32 = 16.0;
 const FOLD_WIDTH: f32 = 24.0;
 /// The room above the camera's picture in the overlay.
 const CAMERA_GAP: f32 = 6.0;
-/// A line in the overlay that says the camera or a sound was lost.
+/// A line in the overlay that says the window, the camera or a sound was lost.
 const LOST_HEIGHT: f32 = 20.0;
+/// How long to wait for a capture's first picture before recording without it. Windows sends one
+/// straight away, even of a screen where nothing moves.
+const FIRST_PICTURE_WAIT: Duration = Duration::from_secs(1);
 /// Which corner the camera lands in over the screen.
 const CAMERA_CORNER: CanvasCorner = CanvasCorner::BottomRight;
 
@@ -180,6 +183,10 @@ impl LiveScreen {
     }
 }
 
+/// The window, the camera and the sound that have stopped coming in the recording under way, in
+/// words.
+pub(super) type Lost = [Option<&'static str>; 3];
+
 /// What the recording controls show.
 #[derive(Clone, Copy)]
 struct Shown {
@@ -187,8 +194,8 @@ struct Shown {
     paused: bool,
     microphone_muted: Option<bool>,
     folded: bool,
-    /// The camera and the sound that have stopped coming, if they have.
-    lost: [Option<&'static str>; 2],
+    /// What has stopped coming: the window, the camera and the sound.
+    lost: Lost,
     /// Whether the camera's picture shows, or `None` without a camera.
     camera_shown: Option<bool>,
 }
@@ -279,6 +286,12 @@ impl ScreenBar {
         live.recording.has_ended()
             || (live.camera.as_ref()).is_some_and(|camera| camera.recording.has_ended())
             || (live.microphone_file.as_ref()).is_some_and(|file| file.recording.has_ended())
+    }
+
+    /// Whether the window being recorded was closed, in words.
+    pub(super) fn window_closed(&self) -> Option<&'static str> {
+        matches!(&self.stage, ScreenStage::Recording(live) if live.recording.source_gone())
+            .then_some(text::WINDOW_CLOSED)
     }
 
     /// Whether the camera beside the screen has stopped while recording, in words.
@@ -522,10 +535,24 @@ impl Editor {
         }
     }
 
+    /// Starts recording, with BareClip's windows kept out of the picture from before the first
+    /// one. They can be captured again if it didn't start, for whatever reason.
     fn start_screen_recording(&mut self, ctx: &egui::Context) {
+        hotkeys::hide_from_captures(true);
+        self.start_hidden_recording(ctx);
+        let recording = (self.screen_bar.as_ref())
+            .is_some_and(|bar| matches!(bar.stage, ScreenStage::Recording(_)));
+        if !recording {
+            hotkeys::hide_from_captures(false);
+        }
+    }
+
+    fn start_hidden_recording(&mut self, ctx: &egui::Context) {
         let default_folder = self.recordings_folder();
         let lands_at = self.position();
         let open_microphone = self.open_microphone;
+        let open_screen = self.open_screen;
+        let pointer = self.settings.screen_pointer;
         let microphone_name = self
             .screen_bar
             .as_ref()
@@ -563,7 +590,8 @@ impl Editor {
             None => None,
         };
         let capture = std::mem::replace(&mut bar.capture, Err("Recording".to_owned()));
-        let Ok(capture) = capture else {
+        let chosen = bar.chosen;
+        let Ok(mut capture) = capture else {
             bar.capture = capture;
             bar.stage = ScreenStage::Waiting;
             return;
@@ -623,6 +651,22 @@ impl Editor {
                 .as_ref()
                 .and_then(|app| RecordingMarker::start(app, path).ok())
         };
+        // A screen's newest picture is from before BareClip's windows were hidden, and stays the
+        // newest until something on the screen changes. A capture started now has none of those.
+        if let Some(screen @ Source::Screen(_)) = chosen {
+            match open_screen(screen, pointer) {
+                Ok(fresh) => capture = fresh,
+                Err(error) => {
+                    self.notice = Some(format!("The recording could not start. {error}"));
+                    self.screen_bar = None;
+                    return;
+                }
+            }
+            let asked = Instant::now();
+            while capture.latest().is_none() && asked.elapsed() < FIRST_PICTURE_WAIT {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         // With a camera, everything opens paused and goes on together, so the files line up
         // however long each encoder takes to open.
         let recording = match ScreenRecording::start(&path, capture, sounds, settings, with_camera)
@@ -698,7 +742,6 @@ impl Editor {
                 file.recording.set_paused(false);
             }
         }
-        hotkeys::hide_from_captures(true);
         if !keys.taken {
             self.notice = Some(format!(
                 "Another program uses one of {}, so use the recording bar instead.",

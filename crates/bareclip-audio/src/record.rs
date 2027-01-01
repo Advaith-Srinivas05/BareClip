@@ -15,9 +15,13 @@ use std::{
 use bareclip_media::{MediaError, RateChange, SOUND_RATE, SoundFile, SoundLabel};
 use rtrb::Consumer;
 
+use crate::{RecordingClock, SoundGap};
+
 const CHANNELS: usize = 2;
 /// How often waiting sound is taken from the queue and written.
 const WRITE_EVERY: Duration = Duration::from_millis(20);
+/// Written over and over to fill a gap.
+static SILENCE: [f32; 4096 * CHANNELS] = [0.0; 4096 * CHANNELS];
 
 /// Shared between a recording and the thread writing it.
 #[derive(Debug, Default)]
@@ -76,14 +80,19 @@ impl SoundRecording {
                 }
             };
             let mut heard = Vec::new();
+            let mut clock = RecordingClock::start();
+            let mut gap = SoundGap::default();
             loop {
                 let stopping = shared.stop.load(Ordering::Acquire);
+                let paused = shared.paused.load(Ordering::Acquire);
                 heard.clear();
                 while let Ok(sample) = queue.pop() {
                     heard.push(sample);
                 }
-                // A paused stretch is thrown away, so the file has no gap.
-                if !shared.paused.load(Ordering::Acquire) && !heard.is_empty() {
+                let recorded = clock.recorded(paused);
+                if heard.is_empty() {
+                    gap.nothing_came(recorded);
+                } else if !paused {
                     if shared.muted.load(Ordering::Acquire) {
                         heard.fill(0.0);
                     }
@@ -91,6 +100,16 @@ impl SoundRecording {
                         Some(change) => change.run(&heard)?,
                         None => heard.clone(),
                     };
+                    // A microphone that stopped being heard for a while, as when the PC slept,
+                    // leaves silence, so the rest stays in step with what is recorded beside it.
+                    let written = shared.written.load(Ordering::Acquire);
+                    let mut silence =
+                        gap.silence_before(recorded, samples.len() / CHANNELS, written) * CHANNELS;
+                    while silence > 0 {
+                        let now = silence.min(SILENCE.len());
+                        write(&mut file, &SILENCE[..now], &shared)?;
+                        silence -= now;
+                    }
                     write(&mut file, &samples, &shared)?;
                 }
                 if stopping {
@@ -349,6 +368,28 @@ mod tests {
             loudest_between(&path, 1.1, 1.9) > 0.2,
             "heard once on again"
         );
+    }
+
+    /// As a microphone does when the PC wakes up.
+    #[test]
+    fn sound_that_stops_coming_and_starts_again_stays_in_step() {
+        let path = folder("gap").join("gap.m4a");
+        let capacity = 48_000 * CHANNELS;
+        let (mut producer, consumer) = RingBuffer::new(capacity);
+        let recording =
+            SoundRecording::start(&path, consumer, 48_000, label(), false).expect("it starts");
+        let started = Instant::now();
+        feed(&mut producer, 48_000, 0.1, capacity);
+        thread::sleep(Duration::from_millis(900));
+        let again = started.elapsed().as_secs_f64();
+        feed(&mut producer, 48_000, 0.5, capacity);
+        recording.stop().expect("it finishes");
+        // The sound that came ended when it came, so it begins its own length before that.
+        let silent_until = again - 0.5;
+        assert!(loudest_between(&path, 0.15, silent_until - 0.1) < 0.01);
+        assert!(loudest_between(&path, silent_until + 0.1, again) > 0.2);
+        let length = length_of(&path);
+        assert!((length - again).abs() < 0.1, "{length} against {again}");
     }
 
     #[test]

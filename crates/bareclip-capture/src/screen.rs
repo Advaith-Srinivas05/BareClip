@@ -21,6 +21,7 @@ use windows::{
                 D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
                 ID3D11Texture2D,
             },
+            Dwm::DwmFlush,
             Dxgi::IDXGIDevice,
             Gdi::HMONITOR,
         },
@@ -68,6 +69,7 @@ pub struct ScreenCapture {
     pool: Direct3D11CaptureFramePool,
     latest: Arc<Mutex<Latest>>,
     size: (u32, u32),
+    source: Source,
 }
 
 impl ScreenCapture {
@@ -148,6 +150,10 @@ impl ScreenCapture {
         // Windows 11 draws a yellow border around what is captured unless told not to, which
         // older versions can't be told.
         let _ = session.SetIsBorderRequired(false);
+        // Windows draws the screen once more first, so the first picture shows BareClip's windows
+        // hidden if they were hidden just before this.
+        // SAFETY: the call takes nothing and only waits.
+        let _ = unsafe { DwmFlush() };
         session
             .StartCapture()
             .map_err(|error| failed("The capture could not start", error))?;
@@ -156,6 +162,7 @@ impl ScreenCapture {
             pool,
             latest,
             size: (size.Width.max(0) as u32, size.Height.max(0) as u32),
+            source,
         })
     }
 }
@@ -172,6 +179,10 @@ impl PictureSource for ScreenCapture {
     /// The size it started at. A window can change size later, which its pictures say.
     fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    fn is_gone(&self) -> bool {
+        self.source.is_closed_window()
     }
 }
 

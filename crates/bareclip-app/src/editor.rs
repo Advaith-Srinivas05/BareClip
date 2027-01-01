@@ -779,9 +779,8 @@ pub struct Editor {
     cut_short: Vec<storage::CutShort>,
     /// Why the last recording ended early, until it has been read.
     recording_problem: Option<Vec<String>>,
-    /// The camera beside a screen and the sound that have stopped coming in the recording under
-    /// way, as it's shown.
-    lost: [Option<&'static str>; 2],
+    /// What has stopped coming in the recording under way, as it's shown.
+    lost: screen_recording::Lost,
     /// The recording bar, while it is open.
     record_bar: Option<recording::RecordBar>,
     /// Where the picture's area was last drawn, which the recording bar floats over.
@@ -1082,7 +1081,7 @@ impl Editor {
             restored_copy: None,
             cut_short: Vec::new(),
             recording_problem: None,
-            lost: [None, None],
+            lost: [None; 3],
             record_bar: None,
             stage_rect: egui::Rect::NOTHING,
             open_microphone: recording::open_real_microphone,
@@ -1217,10 +1216,11 @@ impl Editor {
 
     /// Does something that would replace the project, asking first if that would lose work. A
     /// recording under way is finished and added before that, so it is part of what is asked about.
+    /// If one ended early, this waits until that has been read.
     fn leave_project(&mut self, ctx: &egui::Context, reason: LeaveFor) {
         self.finish_recordings(ctx);
         self.flush_auto_save();
-        if self.has_unsaved_changes() {
+        if self.has_unsaved_changes() || self.recording_problem.is_some() {
             self.leave_for = Some(reason);
         } else {
             self.carry_out(ctx, reason);
@@ -4114,6 +4114,10 @@ impl Editor {
         let Some(reason) = self.leave_for.clone() else {
             return;
         };
+        // Why a recording ended early comes first, and goes on from there.
+        if self.recording_problem.is_some() {
+            return;
+        }
         let mut save = false;
         let mut discard = false;
         let mut cancel = false;
@@ -23271,6 +23275,75 @@ mod tests {
         assert!(!stays_open(&mut editor), "closing again closes it");
     }
 
+    /// A saved project whose voice-over broke just now, which it hasn't noticed yet. With
+    /// `usable`, what was recorded until then can still be used.
+    fn breaking_in_a_saved_project(
+        ctx: &egui::Context,
+        name: &str,
+        usable: bool,
+    ) -> (Editor, PathBuf) {
+        let (mut editor, folder) = ready_to_record(ctx, name);
+        let path = project_folder(name).join("a.bareclip");
+        assert!(editor.save_to(&path));
+        open_record_bar_by_hand(ctx, &mut editor);
+        click_named(ctx, &mut editor, "Start recording");
+        run_for(ctx, &mut editor, 2.5);
+        let file = recorded_files(&folder).pop().expect("a file");
+        let bar = &editor.record_bar;
+        break_file(&file, || {
+            bar.as_ref().is_some_and(recording::RecordBar::has_ended)
+        });
+        if !usable {
+            std::fs::write(&file, "nothing a player can open").expect("it can be written");
+        }
+        (editor, path)
+    }
+
+    #[test]
+    fn a_recording_that_breaks_as_its_project_is_left_is_told_of_before_the_next_one_opens() {
+        let ctx = context();
+        let next = project_folder("breaks-leaving-next").join("b.bareclip");
+        assert!(stacked_project(&ctx).save_to(&next));
+        for usable in [false, true] {
+            let (mut editor, path) =
+                breaking_in_a_saved_project(&ctx, &format!("breaks-leaving-{usable}"), usable);
+
+            editor.import(&ctx, std::slice::from_ref(&next));
+            let_dialog_open(&ctx, &mut editor);
+            assert_eq!(editor.project_path.as_ref(), Some(&path), "{usable}");
+            assert!(says_it_was_cut_short(&ctx, &mut editor, "Microphone "));
+            assert!(!is_named(&ctx, &mut editor, "Don't save"), "one at a time");
+
+            click_rightmost_named(&ctx, &mut editor, "Close");
+            let_dialog_open(&ctx, &mut editor);
+            assert!(editor.recording_problem.is_none());
+            if usable {
+                click_rightmost_named(&ctx, &mut editor, "Save");
+                run_frame(&ctx, &mut editor, vec![]);
+                assert_eq!(recordings_in(&path), 1);
+            }
+            assert_eq!(editor.project_path.as_ref(), Some(&next), "{usable}");
+            assert!(editor.leave_for.is_none());
+        }
+    }
+
+    #[test]
+    fn restart_now_waits_until_a_broken_recording_has_been_read_about() {
+        let ctx = context();
+        let (mut editor, path) = breaking_in_a_saved_project(&ctx, "breaks-restarting", false);
+        editor.relaunch = noted_relaunch;
+        editor.restart_for_new_chip(&ctx);
+        let_dialog_open(&ctx, &mut editor);
+        assert!(relaunched().is_empty());
+        assert!(!editor.closing);
+        assert!(says_it_was_cut_short(&ctx, &mut editor, "Microphone "));
+
+        click_rightmost_named(&ctx, &mut editor, "Close");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert_eq!(relaunched(), [Some(path)]);
+        assert!(editor.closing);
+    }
+
     #[test]
     fn a_voice_over_whose_microphone_is_unplugged_stops_and_keeps_what_it_heard() {
         let ctx = context();
@@ -23888,6 +23961,172 @@ mod tests {
         );
     }
 
+    /// Stands in for a screen where nothing moves, so Windows sends one picture as the capture
+    /// starts and no more. It's red if BareClip's windows were on the screen then, and blue if
+    /// they were hidden.
+    struct StillScreen {
+        started: Instant,
+        shows_bareclip: bool,
+    }
+
+    impl bareclip_capture::PictureSource for StillScreen {
+        fn latest(&self) -> Option<(bareclip_capture::Picture, u64)> {
+            let pixel = if self.shows_bareclip {
+                [0, 0, 255, 255]
+            } else {
+                [255, 0, 0, 255]
+            };
+            let picture = bareclip_capture::Picture {
+                width: 640,
+                height: 360,
+                bgra: pixel.repeat(640 * 360),
+            };
+            (self.started.elapsed() > Duration::from_millis(600)).then_some((picture, 1))
+        }
+
+        fn size(&self) -> (u32, u32) {
+            (640, 360)
+        }
+    }
+
+    fn still_screen(
+        _source: bareclip_capture::Source,
+        _pointer: bool,
+    ) -> Result<Box<dyn bareclip_capture::PictureSource>, String> {
+        Ok(Box::new(StillScreen {
+            started: Instant::now(),
+            shows_bareclip: !hotkeys::HIDDEN.get(),
+        }))
+    }
+
+    #[test]
+    fn a_screen_recording_begins_with_bareclip_already_hidden() {
+        for with_camera in [false, true] {
+            let ctx = context();
+            let name = format!("screen-hidden-{with_camera}");
+            let (mut editor, folder) = ready_to_record_the_screen_and_camera(&ctx, &name);
+            editor.open_screen = still_screen;
+            if with_camera {
+                open_screen_and_camera_bar_by_hand(&ctx, &mut editor);
+            } else {
+                open_screen_bar_by_hand(&ctx, &mut editor);
+            }
+            run_for(&ctx, &mut editor, 0.7);
+            assert!(!hotkeys::HIDDEN.get(), "not while choosing");
+            click_named(&ctx, &mut editor, "Start recording");
+            assert!(hotkeys::HIDDEN.get());
+            run_for(&ctx, &mut editor, 0.5);
+            click_named(&ctx, &mut editor, "Stop");
+            run_frame(&ctx, &mut editor, vec![]);
+            assert!(!hotkeys::HIDDEN.get(), "captured again once stopped");
+
+            let file = file_of_kind(&folder, "Screen ").expect("the screen's file");
+            let mut reader = bareclip_media::PictureReader::open(&file).expect("it opens");
+            let first = reader.next_picture().expect("it decodes").expect("one");
+            let (blue, red) = (first.view().u[0], first.view().v[0]);
+            assert!(blue > 200 && red < 128, "{blue} blue and {red} red");
+        }
+    }
+
+    #[test]
+    fn a_screen_recording_that_cant_start_leaves_bareclip_visible_to_captures() {
+        fn gone(
+            _source: bareclip_capture::Source,
+            _pointer: bool,
+        ) -> Result<Box<dyn bareclip_capture::PictureSource>, String> {
+            Err("That can't be recorded.".to_owned())
+        }
+        let ctx = context();
+        let (mut editor, folder) =
+            ready_to_record_the_screen_and_camera(&ctx, "screen-hidden-fails");
+        std::fs::create_dir_all(&folder).expect("the folder can be made");
+        let in_the_way = folder.join("a file");
+        std::fs::write(&in_the_way, "not a folder").expect("it can be written");
+        for reason in ["folder", "screen", "camera"] {
+            open_screen_and_camera_bar_by_hand(&ctx, &mut editor);
+            editor.settings.recordings_folder = Some(folder.clone());
+            match reason {
+                "folder" => editor.settings.recordings_folder = Some(in_the_way.clone()),
+                "screen" => editor.open_screen = gone,
+                _ => {
+                    editor.open_screen = made_up_screen;
+                    if let Some(pick) = editor.camera_pick() {
+                        pick.take_running();
+                    }
+                }
+            }
+            editor.notice = None;
+            click_named(&ctx, &mut editor, "Start recording");
+            run_frame(&ctx, &mut editor, vec![]);
+            assert!(!hotkeys::HIDDEN.get(), "{reason}");
+            let recording =
+                (editor.screen_bar.as_ref()).is_some_and(screen_recording::ScreenBar::is_recording);
+            assert!(!recording, "{reason}");
+            editor.open_screen = made_up_screen;
+            editor.screen_bar = None;
+            run_frame(&ctx, &mut editor, vec![]);
+        }
+    }
+
+    #[test]
+    fn closing_the_window_being_recorded_is_said_while_the_recording_goes_on() {
+        thread_local! {
+            static CLOSED: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        }
+        struct Window(MadeUpScreen, Arc<AtomicBool>);
+        impl bareclip_capture::PictureSource for Window {
+            fn latest(&self) -> Option<(bareclip_capture::Picture, u64)> {
+                self.0.latest()
+            }
+
+            fn size(&self) -> (u32, u32) {
+                self.0.size
+            }
+
+            fn is_gone(&self) -> bool {
+                self.1.load(Ordering::Acquire)
+            }
+        }
+        fn window(
+            _source: bareclip_capture::Source,
+            _pointer: bool,
+        ) -> Result<Box<dyn bareclip_capture::PictureSource>, String> {
+            let screen = MadeUpScreen {
+                started: Instant::now(),
+                size: (640, 360),
+            };
+            Ok(Box::new(Window(screen, CLOSED.with(Arc::clone))))
+        }
+        let ctx = context();
+        let (mut editor, folder) = ready_to_record_the_screen(&ctx, "screen-window-closed");
+        editor.open_screen = window;
+        open_screen_bar_by_hand(&ctx, &mut editor);
+        choose_the_game_window(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 0.5);
+        click_named(&ctx, &mut editor, "Show only Pause and Stop");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(!shows_text(&ctx, &mut editor, text::WINDOW_CLOSED));
+
+        CLOSED.with(|closed| closed.store(true, Ordering::Release));
+        run_for(&ctx, &mut editor, 0.5);
+        assert_eq!(
+            count_text(&ctx, &mut editor, text::WINDOW_CLOSED),
+            2,
+            "in the bar and in the folded overlay"
+        );
+        assert_eq!(
+            editor.notice.as_deref(),
+            Some(text::lost_note(text::WINDOW_CLOSED)),
+            "and in the main window"
+        );
+        click_named(&ctx, &mut editor, "Stop");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.recording_problem.is_none());
+        let file = file_of_kind(&folder, "Screen ").expect("the screen's file");
+        assert!(seconds_of(&file) > 0.8, "it went on");
+    }
+
     /// Opens Settings on its Keybinds tab.
     fn open_keybind_settings(ctx: &egui::Context, editor: &mut Editor) {
         editor.settings_tab = SettingsTab::Keybinds;
@@ -24022,6 +24261,39 @@ mod tests {
             &mut editor,
             "Ctrl+Alt+Shift+R is already another recording key."
         ));
+    }
+
+    #[test]
+    fn the_keys_for_cut_copy_and_paste_are_refused_as_recording_keys() {
+        let ctx = context();
+        let (mut editor, _folder) = ready_to_record(&ctx, "keys-clipboard");
+        open_keybind_settings(&ctx, &mut editor);
+        let let_go_of_paste = egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+        };
+        for event in [
+            egui::Event::Copy,
+            egui::Event::Cut,
+            egui::Event::Paste("copied".to_owned()),
+            // With nothing copied, this is all that comes.
+            let_go_of_paste,
+        ] {
+            click_named(&ctx, &mut editor, "Stop recording: Ctrl+Alt+Shift+R");
+            run_frame(&ctx, &mut editor, vec![]);
+            assert!(!shows_text(&ctx, &mut editor, text::CLIPBOARD_KEYS_REFUSED));
+            run_frame(&ctx, &mut editor, vec![event.clone()]);
+            run_frame(&ctx, &mut editor, vec![]);
+            assert_eq!(editor.settings.stop_key, hotkeys::Shortcut::STOP);
+            assert!(
+                shows_text(&ctx, &mut editor, text::CLIPBOARD_KEYS_REFUSED),
+                "{event:?}"
+            );
+            assert!(editor.waiting_for_key.is_none(), "{event:?}");
+        }
     }
 
     #[test]

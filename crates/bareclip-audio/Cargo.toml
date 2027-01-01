@@ -11,3 +11,4 @@ bareclip-media.workspace = true
 cpal.workspace = true
 nnnoiseless.workspace = true
 rtrb.workspace = true
+windows-sys.workspace = true

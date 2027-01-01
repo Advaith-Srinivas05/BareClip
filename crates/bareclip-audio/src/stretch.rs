@@ -133,7 +133,9 @@ impl Stretch {
     }
 
     /// The tape's sound at a frame on the timeline: smoothly between two frames when slow, and the
-    /// average of what it passes over when fast.
+    /// average of what it passes over when fast. Each speed but a whole one lands between frames
+    /// there too, where taking the nearest would add a hiss, so a curve through four averages
+    /// gives what lies between.
     fn tape_at(&self, frames: &impl Frames, frame: i64) -> [f32; 2] {
         let place = frame as f64 * self.factor;
         let first = place.floor() as i64;
@@ -143,13 +145,21 @@ impl Stretch {
             return [a[0] + (b[0] - a[0]) * along, a[1] + (b[1] - a[1]) * along];
         }
         let span = (self.factor.round() as i64).clamp(1, MOST_AVERAGED);
-        let mut sum = [0.0_f32; 2];
-        for at in first..first + span {
-            let sample = self.read(frames, at);
-            sum[0] += sample[0];
-            sum[1] += sample[1];
+        let average = |from: i64| {
+            let mut sum = [0.0_f32; 2];
+            for at in from..from + span {
+                let sample = self.read(frames, at);
+                sum[0] += sample[0];
+                sum[1] += sample[1];
+            }
+            sum.map(|sum| sum / span as f32)
+        };
+        let along = (place - first as f64) as f32;
+        if along == 0.0 {
+            return average(first);
         }
-        [sum[0] / span as f32, sum[1] / span as f32]
+        let [a, b, c, d] = [-1, 0, 1, 2].map(|next| average(first + next));
+        [0, 1].map(|side| between([a[side], b[side], c[side], d[side]], along))
     }
 
     /// Where near this place the next grain lines up best with how the last one carries on.
@@ -201,6 +211,13 @@ impl Stretch {
         self.grain_at += HOP as i64;
         self.last_read = Some(place);
     }
+}
+
+/// The value `along` of the way from the second of four evenly spaced samples to the third, on a
+/// smooth curve through all four (Catmull-Rom).
+fn between([a, b, c, d]: [f32; 4], along: f32) -> f32 {
+    let bend = 2.0 * a - 5.0 * b + 4.0 * c - d + along * (3.0 * (b - c) + d - a);
+    b + 0.5 * along * (c - a + along * bend)
 }
 
 #[cfg(test)]
@@ -282,6 +299,49 @@ mod tests {
             frequency_of(&stretched(speed(0.5, false), &tone(440.0), 1.0)),
             220.0,
         );
+    }
+
+    /// How far a tone stands out from everything else in a sound, in decibels.
+    fn clearness(samples: &[f32], frequency: f64) -> f64 {
+        let waves: Vec<(f64, f64, f64)> = samples
+            .iter()
+            .enumerate()
+            .map(|(at, sample)| {
+                let turn = at as f64 / RATE * frequency * std::f64::consts::TAU;
+                (turn.sin(), turn.cos(), f64::from(*sample))
+            })
+            .collect();
+        // Over whole turns of the tone, its two halves don't disturb each other.
+        let share = |wave: fn(&(f64, f64, f64)) -> f64| {
+            waves.iter().map(wave).sum::<f64>() * 2.0 / waves.len() as f64
+        };
+        let (sine, cosine) = (share(|(s, _, x)| s * x), share(|(_, c, x)| c * x));
+        let (mut tone, mut rest) = (0.0, 0.0);
+        for (s, c, x) in waves {
+            let wanted = sine * s + cosine * c;
+            tone += wanted * wanted;
+            rest += (x - wanted) * (x - wanted);
+        }
+        10.0 * (tone / rest.max(1e-30)).log10()
+    }
+
+    #[test]
+    fn a_fast_tape_adds_no_hiss_at_speeds_that_are_not_whole() {
+        for (factor, frequency, least) in [
+            (1.25, 1000.0, 60.0),
+            (1.25, 4000.0, 50.0),
+            (1.5, 4000.0, 50.0),
+            (1.1, 4000.0, 50.0),
+            (3.3, 1000.0, 60.0),
+            (2.0, 4000.0, 100.0),
+            (16.0, 400.0, 100.0),
+            // The slow tape, as it was.
+            (0.8, 4000.0, 35.0),
+        ] {
+            let out = stretched(speed(factor, false), &tone(frequency), 1.0);
+            let clear = clearness(&out, frequency * speed(factor, false).as_factor());
+            assert!(clear > least, "{factor}x {frequency} Hz: {clear:.1} dB");
+        }
     }
 
     #[test]

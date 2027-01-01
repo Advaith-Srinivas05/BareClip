@@ -465,11 +465,11 @@ impl Editor {
             self.stop_screen_recording(ctx);
         }
         // What is left is worth going on with when a sound or the camera beside a screen is lost,
-        // so that is only said.
+        // and whoever closed the window being recorded may want a last word, so that is only said.
         let lost = match (&self.screen_bar, &self.camera_bar) {
-            (Some(bar), _) => [bar.camera_lost(), bar.sound_lost()],
-            (None, Some(bar)) => [None, bar.sound_lost()],
-            (None, None) => [None, None],
+            (Some(bar), _) => [bar.window_closed(), bar.camera_lost(), bar.sound_lost()],
+            (None, Some(bar)) => [None, None, bar.sound_lost()],
+            (None, None) => [None; 3],
         };
         for (lost, before) in lost.into_iter().zip(self.lost) {
             if let Some(lost) = lost
@@ -1122,6 +1122,9 @@ impl Editor {
             });
         if close {
             self.recording_problem = None;
+            if let Some(reason) = self.leave_for.take() {
+                self.leave_project(ctx, reason);
+            }
         }
     }
 
@@ -1299,8 +1302,29 @@ impl Editor {
             return false;
         };
         let mut pressed = Vec::new();
+        let mut clipboard = false;
         ctx.input_mut(|input| {
             input.events.retain(|event| match event {
+                // Ctrl+C and the like arrive as what they do. Ctrl+V with nothing copied only
+                // arrives as it's let go of.
+                egui::Event::Cut
+                | egui::Event::Copy
+                | egui::Event::Paste(_)
+                | egui::Event::PasteImage(_) => {
+                    clipboard = true;
+                    false
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } if (*key == Key::V && modifiers.command_only())
+                    || (*key == Key::Insert && modifiers.shift) =>
+                {
+                    clipboard = true;
+                    false
+                }
                 egui::Event::Key {
                     key,
                     pressed: down,
@@ -1316,6 +1340,10 @@ impl Editor {
             });
         });
         let Some(&(key, modifiers)) = pressed.first() else {
+            if clipboard {
+                self.waiting_for_key = None;
+                self.key_problem = Some(text::CLIPBOARD_KEYS_REFUSED.to_owned());
+            }
             return false;
         };
         if key == Key::Escape {

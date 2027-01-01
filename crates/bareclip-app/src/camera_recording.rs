@@ -735,7 +735,7 @@ impl Editor {
                                 if let CameraState::Failed(problem) = &state {
                                     ui.colored_label(palette.danger, text::CAMERA_LOST)
                                         .on_hover_text(problem);
-                                } else if let [_, Some(lost)] = self.lost {
+                                } else if let [.., Some(lost)] = self.lost {
                                     ui.colored_label(palette.danger, lost)
                                         .on_hover_text(text::lost_note(lost));
                                 } else if settings.camera_microphone {

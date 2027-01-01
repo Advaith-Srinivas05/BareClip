@@ -342,7 +342,9 @@ pub const WINDOWS_DEFAULT_MICROPHONE: &str = "Windows default";
 pub const ONLY_THIS_APPS_SOUND: &str = "Only this app's sound";
 /// Said after why one program's sound couldn't be listened to.
 pub const ALL_PC_SOUND_INSTEAD: &str = "All PC sound will be recorded instead.";
-/// Shown while recording, once the microphone or the PC's sound has stopped coming.
+/// Shown while recording, once the window being recorded, the microphone, the PC's sound or the
+/// camera has stopped coming.
+pub const WINDOW_CLOSED: &str = "Window closed";
 pub const MICROPHONE_LOST: &str = "Microphone lost";
 pub const PC_SOUND_LOST: &str = "PC sound lost";
 pub const ALL_SOUND_LOST: &str = "All sound lost";
@@ -352,11 +354,14 @@ pub const VOICE_OVER_LOST: &str = "The microphone stopped being heard. It may ha
 
 /// Said of a recording that ended early and can't be opened.
 pub const OFFERED_AGAIN: &str =
-    "What can't be opened is offered again if it can be reached the next time BareClip starts.";
+    "What can't be opened is offered again when BareClip starts and can reach it.";
 
-/// What a lost sound or camera means for the recording under way.
+/// What a closed window or a lost sound or camera means for the recording under way.
 pub fn lost_note(lost: &str) -> &'static str {
     match lost {
+        WINDOW_CLOSED => {
+            "The window being recorded was closed, so its last picture stays for the rest of this recording."
+        }
         MICROPHONE_LOST => {
             "The microphone stopped being heard, so the rest of this recording may be without it."
         }
@@ -422,6 +427,11 @@ pub fn plain_key_warning(key: crate::hotkeys::Shortcut) -> String {
         key.name()
     )
 }
+
+/// Why the keys for Cut, Copy and Paste can't be a recording key, which would take them from every
+/// program while recording.
+pub const CLIPBOARD_KEYS_REFUSED: &str =
+    "Cut, Copy and Paste use those keys in every program, so pick another.";
 
 /// The line under the default microphone, if the one picked isn't plugged in.
 pub const DEFAULT_MICROPHONE_GONE: &str =

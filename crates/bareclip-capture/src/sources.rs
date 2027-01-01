@@ -11,7 +11,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
             MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
         },
     },
@@ -23,6 +23,17 @@ use windows::{
 pub enum Source {
     Screen(isize),
     Window(isize),
+}
+
+impl Source {
+    /// Whether it's a window that has been closed. One that is only minimised isn't.
+    pub(crate) fn is_closed_window(self) -> bool {
+        let Self::Window(window) = self else {
+            return false;
+        };
+        // SAFETY: Windows only looks the handle up, whatever it is.
+        !unsafe { IsWindow(Some(HWND(window as *mut std::ffi::c_void))) }.as_bool()
+    }
 }
 
 /// A source as it is offered to pick from.
@@ -158,6 +169,7 @@ fn offer(window: HWND) -> Option<Offered> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
     #[test]
     fn there_is_a_main_screen_first() {
@@ -170,6 +182,15 @@ mod tests {
                 .iter()
                 .all(|screen| screen.size.0 > 0 && screen.size.1 > 0)
         );
+    }
+
+    #[test]
+    fn only_a_window_that_is_no_longer_there_is_closed() {
+        // SAFETY: the desktop's own window is always there.
+        let desktop = unsafe { GetDesktopWindow() };
+        assert!(!Source::Window(desktop.0 as isize).is_closed_window());
+        assert!(Source::Window(0).is_closed_window());
+        assert!(!Source::Screen(0).is_closed_window());
     }
 
     #[test]

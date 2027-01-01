@@ -841,7 +841,8 @@ pub struct CutShort {
     pub file: PathBuf,
 }
 
-/// Recordings left by runs that ended without stopping them, whose files are still there.
+/// Recordings left by runs that ended without stopping them, whose files are still there. One on a
+/// drive that isn't there now is kept for a later start, when it may be plugged in again.
 pub fn cut_short_recordings(app_folder: &Path) -> Vec<CutShort> {
     let Ok(entries) = fs::read_dir(app_folder.join(RECORDING_FOLDER)) else {
         return Vec::new();
@@ -862,8 +863,12 @@ pub fn cut_short_recordings(app_folder: &Path) -> Vec<CutShort> {
             if file.is_file() {
                 Some(CutShort { marker, file })
             } else {
-                // Nothing was kept, so there is nothing to offer.
-                discard_recovery(&marker);
+                let drive_gone = file.is_absolute()
+                    && (file.ancestors().last()).is_some_and(|drive| !drive.exists());
+                if !drive_gone {
+                    // Nothing was kept, so there is nothing to offer.
+                    discard_recovery(&marker);
+                }
                 None
             }
         })
@@ -1549,22 +1554,53 @@ mod tests {
         assert!(cut_short_recordings(&folder).is_empty());
     }
 
+    fn recording_markers(folder: &Path) -> Vec<PathBuf> {
+        fs::read_dir(folder.join(RECORDING_FOLDER))
+            .expect("the folder is there")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == RECORDING_EXTENSION)
+            })
+            .collect()
+    }
+
     #[test]
     fn a_cut_short_recording_with_no_file_is_forgotten() {
         let folder = temporary_folder("recording-no-file");
-        drop(RecordingMarker::start(&folder, &folder.join("never made.m4a")).expect("it starts"));
-        assert!(cut_short_recordings(&folder).is_empty());
-        let left = fs::read_dir(folder.join(RECORDING_FOLDER))
-            .expect("the folder is there")
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == RECORDING_EXTENSION)
-            })
-            .count();
-        assert_eq!(left, 0, "the marker was tidied away");
+        let drive_there = ["never made.m4a", r"gone too\never made.m4a"];
+        for missing in drive_there.map(|name| folder.join(name)) {
+            drop(RecordingMarker::start(&folder, &missing).expect("it starts"));
+            assert!(cut_short_recordings(&folder).is_empty());
+            let left = recording_markers(&folder);
+            assert!(left.is_empty(), "the marker was tidied away: {left:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_short_recording_on_a_missing_drive_is_kept_until_it_is_back() {
+        let folder = temporary_folder("recording-no-drive");
+        let drive = ('D'..='Z')
+            .rev()
+            .map(|letter| PathBuf::from(format!(r"{letter}:\")))
+            .find(|drive| !drive.exists())
+            .expect("a letter no drive has");
+        let file = drive.join("recordings").join("Microphone.m4a");
+        drop(RecordingMarker::start(&folder, &file).expect("it starts"));
+        for start in 1..=3 {
+            assert!(cut_short_recordings(&folder).is_empty());
+            assert_eq!(recording_markers(&folder).len(), 1, "start {start}");
+        }
+        // The drive is back, as far as the marker can tell.
+        let back = folder.join("Microphone.m4a");
+        fs::write(&back, "sound").expect("written");
+        let marker = recording_markers(&folder).remove(0);
+        fs::write(&marker, back.to_string_lossy().as_bytes()).expect("written");
+        assert_eq!(
+            cut_short_recordings(&folder),
+            [CutShort { marker, file: back }]
+        );
     }
 
     const HOLDER_FOLDER: &str = "BARECLIP_RECOVERY_HOLDER";

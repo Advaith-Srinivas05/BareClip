@@ -13,9 +13,10 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+use bareclip_audio::{RecordingClock, SoundGap};
 use bareclip_media::{
     BgraConverter, MediaError, Quality, RateChange, SOUND_CHANNELS, SOUND_RATE, ScreenPicture,
     SoundLabel, VideoFormat, VideoSettings, VideoWriter,
@@ -38,6 +39,10 @@ pub trait PictureSource: Send {
     fn latest(&self) -> Option<(Picture, u64)>;
     /// The size it started at.
     fn size(&self) -> (u32, u32);
+    /// Whether what it shows is gone for good, as a window that was closed is.
+    fn is_gone(&self) -> bool {
+        false
+    }
 }
 
 /// One sound track to record: stereo at `rate` coming out of `queue`.
@@ -73,6 +78,8 @@ impl Default for ScreenSettings {
 struct Control {
     paused: AtomicBool,
     stop: AtomicBool,
+    /// What is being recorded is gone, so its last picture is repeated from then on.
+    gone: AtomicBool,
     frames: AtomicU64,
     /// One for each sound track, in order.
     muted: Vec<AtomicBool>,
@@ -97,6 +104,7 @@ struct TrackIn {
     /// Frames written, at `SOUND_RATE`.
     written: u64,
     heard: Vec<f32>,
+    gap: SoundGap,
 }
 
 impl ScreenRecording {
@@ -154,6 +162,7 @@ impl ScreenRecording {
                             change,
                             written: 0,
                             heard: Vec::new(),
+                            gap: SoundGap::default(),
                         })
                     })
                     .collect::<Result<Vec<_>, MediaError>>()?;
@@ -237,6 +246,12 @@ impl ScreenRecording {
         self.worker.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
+    /// Whether what it records is gone for good, as a window that was closed is. The recording
+    /// goes on with the last picture.
+    pub fn source_gone(&self) -> bool {
+        self.control.gone.load(Ordering::Acquire)
+    }
+
     /// Writes what is still waiting and finishes the file. Gives its length in seconds.
     pub fn stop(mut self) -> Result<f64, MediaError> {
         self.finish()
@@ -307,8 +322,9 @@ impl Recorder {
     }
 
     /// Writes whatever sound has arrived, or throws it away while paused, and fills silence
-    /// where a track has fallen behind `recorded` seconds. A muted track gets silence as long as
-    /// what was heard.
+    /// where a track has fallen behind `recorded` seconds. Sound that starts again after a gap is
+    /// put where it was heard, since that silence stops short of the clock. A muted track gets
+    /// silence as long as what was heard.
     fn write_sound(
         &mut self,
         paused: bool,
@@ -323,12 +339,18 @@ impl Recorder {
             if paused {
                 continue;
             }
-            if !track.heard.is_empty() {
+            if track.heard.is_empty() {
+                track.gap.nothing_came(recorded);
+            } else {
                 let samples = match &mut track.change {
                     Some(change) => change.run(&track.heard)?,
                     None => track.heard.clone(),
                 };
                 let whole = samples.len() / SOUND_CHANNELS * SOUND_CHANNELS;
+                let silence =
+                    (track.gap).silence_before(recorded, whole / SOUND_CHANNELS, track.written);
+                self.writer.write_silence(index, silence)?;
+                track.written += silence as u64;
                 if muted
                     .get(index)
                     .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -352,23 +374,15 @@ impl Recorder {
 }
 
 fn record(mut recorder: Recorder, control: &Control) -> Result<f64, MediaError> {
-    let started = Instant::now();
-    let mut paused_for = Duration::ZERO;
-    let mut paused_since: Option<Instant> = None;
+    let mut clock = RecordingClock::start();
     let mut frames: u64 = 0;
     loop {
         let stopping = control.stop.load(Ordering::Acquire);
         let paused = control.paused.load(Ordering::Acquire);
-        match (paused, paused_since) {
-            (true, None) => paused_since = Some(Instant::now()),
-            (false, Some(since)) => {
-                paused_for += since.elapsed();
-                paused_since = None;
-            }
-            _ => {}
+        if recorder.pictures.is_gone() {
+            control.gone.store(true, Ordering::Release);
         }
-        let now_paused = paused_since.map_or(Duration::ZERO, |since| since.elapsed());
-        let recorded = (started.elapsed() - paused_for - now_paused).as_secs_f64();
+        let recorded = clock.recorded(paused);
         if !paused {
             // Every frame due by now, so a slow moment is caught up with repeats.
             let due = (recorded * f64::from(recorder.fps)).floor() as u64 + 1;
@@ -378,7 +392,8 @@ fn record(mut recorder: Recorder, control: &Control) -> Result<f64, MediaError> 
                 control.frames.store(frames, Ordering::Release);
             }
         }
-        recorder.write_sound(paused, recorded, &control.muted)?;
+        // Looked at again, because writing pictures takes a while and sound kept coming.
+        recorder.write_sound(paused, clock.recorded(paused), &control.muted)?;
         if stopping {
             break;
         }
@@ -392,7 +407,7 @@ fn record(mut recorder: Recorder, control: &Control) -> Result<f64, MediaError> 
 mod tests {
     use super::*;
     use rtrb::RingBuffer;
-    use std::{path::PathBuf, sync::Mutex};
+    use std::{path::PathBuf, sync::Mutex, time::Instant};
 
     /// Stands in for the screen: a picture whose colour changes when told to.
     struct MadeUp {
@@ -662,6 +677,121 @@ mod tests {
             loudest_between(&path, 0.0, 10.0) < 0.01,
             "the sound from before it went on is gone"
         );
+    }
+
+    /// Windows sends nothing while the PC is silent, then sound in pieces of 10 ms.
+    #[test]
+    fn sound_that_starts_after_silence_is_where_it_was_heard() {
+        let path = folder("late-sound").join("screen.mp4");
+        let latest = Arc::new(Mutex::new(None));
+        show(&latest, (160, 90), [0, 0, 255]);
+        let (mut playing, queue) = RingBuffer::new(48_000 * 8);
+        let recording = ScreenRecording::start(
+            &path,
+            Box::new(MadeUp {
+                latest,
+                size: (160, 90),
+            }),
+            vec![SoundFeed {
+                queue,
+                rate: 48_000,
+                name: "PC sound".to_owned(),
+                muted: false,
+            }],
+            ScreenSettings::default(),
+            false,
+        )
+        .expect("it starts");
+        let started = Instant::now();
+        let mut began = Vec::new();
+        for silence in [730, 410, 905, 120] {
+            thread::sleep(Duration::from_millis(silence));
+            began.push(started.elapsed().as_secs_f64());
+            let beep = Instant::now();
+            let mut fed = 0;
+            while fed < 15 {
+                thread::sleep(Duration::from_millis(1));
+                while fed < 15 && beep.elapsed() >= Duration::from_millis(10 * (fed + 1)) {
+                    for at in 0..480 {
+                        let sample = if at % 48 < 24 { 0.5 } else { -0.5 };
+                        let _ = playing.push(sample);
+                        let _ = playing.push(sample);
+                    }
+                    fed += 1;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        recording.stop().expect("it finishes");
+
+        let heard = starts_of_sound(&path);
+        assert_eq!(heard.len(), began.len(), "{heard:?} against {began:?}");
+        for (heard, began) in heard.iter().zip(&began) {
+            assert!(
+                (heard - began).abs() < 0.05,
+                "heard at {heard} s rather than {began} s"
+            );
+        }
+    }
+
+    /// When a file's sound starts after at least 60 ms of silence, each time, in seconds.
+    fn starts_of_sound(path: &Path) -> Vec<f64> {
+        use bareclip_media::{AudioPreview, AudioStep};
+        let mut sound = AudioPreview::open(path, SOUND_RATE).expect("it opens");
+        let mut starts = Vec::new();
+        let mut last_loud = -1.0;
+        loop {
+            match sound.next_step().expect("it decodes") {
+                AudioStep::Chunk(chunk) => {
+                    for (index, pair) in chunk.samples.as_chunks::<2>().0.iter().enumerate() {
+                        let frame = chunk.start_frame + index as i64;
+                        let at = frame as f64 / f64::from(SOUND_RATE);
+                        if pair[0].abs() > 0.2 {
+                            if at - last_loud > 0.06 {
+                                starts.push(at);
+                            }
+                            last_loud = at;
+                        }
+                    }
+                }
+                AudioStep::Pending => {}
+                AudioStep::End => return starts,
+            }
+        }
+    }
+
+    #[test]
+    fn a_recording_says_when_what_it_shows_is_gone_and_goes_on() {
+        struct Closing(MadeUp, Arc<AtomicBool>);
+        impl PictureSource for Closing {
+            fn latest(&self) -> Option<(Picture, u64)> {
+                self.0.latest()
+            }
+
+            fn size(&self) -> (u32, u32) {
+                self.0.size()
+            }
+
+            fn is_gone(&self) -> bool {
+                self.1.load(Ordering::Acquire)
+            }
+        }
+        let path = folder("gone").join("screen.mp4");
+        let latest = Arc::new(Mutex::new(None));
+        show(&latest, (160, 90), [0, 0, 255]);
+        let size = (160, 90);
+        let gone = Arc::new(AtomicBool::new(false));
+        let pictures = Box::new(Closing(MadeUp { latest, size }, gone.clone()));
+        let settings = ScreenSettings::default();
+        let recording =
+            ScreenRecording::start(&path, pictures, Vec::new(), settings, false).expect("starts");
+        thread::sleep(Duration::from_millis(200));
+        assert!(!recording.source_gone());
+        gone.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(500));
+        assert!(recording.source_gone() && !recording.has_ended());
+        let seconds = recording.stop().expect("it finishes");
+        assert!(seconds > 0.5, "{seconds} s");
     }
 
     /// The loudest sample of a file's first sound track between two times, in seconds.
