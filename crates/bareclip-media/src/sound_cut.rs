@@ -26,7 +26,8 @@ use ffmpeg_next::{
 use crate::{
     error::MediaError,
     export::{claim_temporary, clear_codec_tag, copy_stream_identity},
-    probe::to_time_base,
+    full::write_finished,
+    probe::{sound_clock_start, to_time_base},
 };
 
 /// How a sound file was cut.
@@ -127,6 +128,11 @@ fn cut(
     let one_track = sounds.len() == 1;
     let muxer = muxer_for(output_path).ok_or(ffmpeg::Error::MuxerNotFound)?;
     let mut output = crate::open::output_as(output_path, muxer)?;
+    let clock_start = Ticks::from_seconds(sound_clock_start(&input)).0;
+    let range = TimeRange {
+        start: Ticks(range.start.0.saturating_add(clock_start)),
+        end: Ticks(range.end.0.saturating_add(clock_start)),
+    };
     if one_track && codec_id == codec::Id::FLAC {
         decode_and_write_flac(&mut input, index, &mut output, range, cancel, progress)?;
         return Ok(SoundCut::Exact);
@@ -400,7 +406,7 @@ fn decode_and_write_flac(
             frame.set_pts(Some(*written));
             *written += count as i64;
             encoder.send_frame(&frame)?;
-            drain(encoder, output, out_base, rate)?;
+            write_finished(encoder, 0, Rational(1, rate as i32), out_base, output)?;
         }
         Ok(())
     };
@@ -450,24 +456,9 @@ fn decode_and_write_flac(
         return Err(no_sound_there());
     }
     encoder.send_eof()?;
-    drain(&mut encoder, output, out_base, rate)?;
+    write_finished(&mut encoder, 0, Rational(1, rate as i32), out_base, output)?;
     output.write_trailer()?;
     progress(1.0);
-    Ok(())
-}
-
-fn drain(
-    encoder: &mut encoder::Audio,
-    output: &mut format::context::Output,
-    out_base: Rational,
-    rate: u32,
-) -> Result<(), MediaError> {
-    let mut packet = Packet::empty();
-    while encoder.receive_packet(&mut packet).is_ok() {
-        packet.set_stream(0);
-        packet.rescale_ts(Rational(1, rate as i32), out_base);
-        packet.write_interleaved(output)?;
-    }
     Ok(())
 }
 

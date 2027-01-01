@@ -202,6 +202,133 @@ pub fn silent_mp4() -> PathBuf {
     })
 }
 
+/// The pictures of `h264_mp4` three times over, with no sound and a timecode, as some cameras
+/// write.
+pub fn timecode_mp4() -> PathBuf {
+    // Made first, because the cache holds its lock while it makes a clip.
+    let plain = h264_mp4();
+    cached("timecode.mp4", |path| {
+        run_ffmpeg(
+            &[
+                "-stream_loop",
+                "2",
+                "-i",
+                &plain.to_string_lossy(),
+                "-map",
+                "0:v",
+                "-c",
+                "copy",
+                "-timecode",
+                "01:00:00:00",
+            ],
+            path,
+        );
+    })
+}
+
+/// Half a minute of a steady tone in AAC.
+pub fn long_tone_m4a() -> PathBuf {
+    cached("long-tone.m4a", |path| {
+        run_ffmpeg(
+            &["-f", "lavfi", "-i", &tone_source(440, 30), "-c:a", "aac"],
+            path,
+        );
+    })
+}
+
+/// Two seconds of numbered frames at 30 a second, and then three of a bigger picture at 25, as
+/// two video tracks. `default` is the track a player should show, or both if there is none.
+pub fn two_pictures_mkv(default: Option<usize>) -> PathBuf {
+    let name = match default {
+        Some(track) => format!("two-pictures-{track}.mkv"),
+        None => "two-pictures.mkv".to_owned(),
+    };
+    cached(&name, |path| {
+        let chosen = |track| {
+            if default.is_none_or(|default| default == track) {
+                "default"
+            } else {
+                "0"
+            }
+        };
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &video_source(2),
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=25:d=3,format=yuv420p",
+                "-map",
+                "0",
+                "-map",
+                "1",
+                "-c:v",
+                "libopenh264",
+                "-b:v:0",
+                "500k",
+                "-b:v:1",
+                "8M",
+                "-g",
+                "25",
+                "-disposition:v:0",
+                chosen(0),
+                "-disposition:v:1",
+                chosen(1),
+            ],
+            path,
+        );
+    })
+}
+
+/// `silent_mp4` with a big cover picture, which FFmpeg also counts as video.
+pub fn covered_mp4() -> PathBuf {
+    let plain = silent_mp4();
+    cached("covered.mp4", |path| {
+        run_ffmpeg(
+            &[
+                "-i",
+                &plain.to_string_lossy(),
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1280x720:r=1:d=1",
+                "-map",
+                "1",
+                "-map",
+                "0",
+                "-c:v:0",
+                "png",
+                "-c:v:1",
+                "copy",
+                "-disposition:v:0",
+                "attached_pic",
+            ],
+            path,
+        );
+    })
+}
+
+/// Only sound, beeping at the start of every second for five, with a tone at the very end. In an
+/// MPEG transport stream its clock starts 1.4 s in.
+pub fn beeps_to_the_end(codec: &str, extension: &str) -> PathBuf {
+    cached(&format!("to-the-end-{codec}.{extension}"), |path| {
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='0.8*sin(2*PI*440*t)*lt(mod(t,1),0.1)+0.8*sin(2*PI*440*t)*gt(t,4.8)':d=5:s=48000",
+                "-c:a",
+                codec,
+            ],
+            path,
+        );
+    })
+}
+
 /// HEVC with B-frames in Matroska and two named audio tracks at different pitches,
 /// like an OBS recording with game and microphone audio kept apart.
 pub fn b_frames_two_tracks_mkv() -> PathBuf {

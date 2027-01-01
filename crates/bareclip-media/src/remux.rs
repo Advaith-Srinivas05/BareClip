@@ -91,12 +91,19 @@ struct Source {
 }
 
 impl Source {
+    /// Reads on to the next packet with a stream to go to. A timecode, say, has none, and waiting
+    /// on one would hold up the rest of its file.
     fn read_next(&mut self) -> Result<(), MediaError> {
         let mut packet = Packet::empty();
-        self.next = match packet.read(&mut self.input) {
-            Ok(()) => Some(packet),
-            Err(ffmpeg::Error::Eof) => None,
-            Err(error) => return Err(error.into()),
+        self.next = loop {
+            match packet.read(&mut self.input) {
+                Ok(()) if matches!(self.streams.get(packet.stream()), Some(Some(_))) => {
+                    break Some(packet);
+                }
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => break None,
+                Err(error) => return Err(error.into()),
+            }
         };
         Ok(())
     }
@@ -198,16 +205,7 @@ fn write_joined(picture: &Path, sound: &Path, path: &Path) -> Result<(), MediaEr
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(index, _)| index);
         let Some(earliest) = earliest else {
-            // Anything left has no stream to go to.
-            if sources.iter().all(|source| source.next.is_none()) {
-                break;
-            }
-            for source in &mut sources {
-                if source.next.is_some() {
-                    source.read_next()?;
-                }
-            }
-            continue;
+            break;
         };
         let source = &mut sources[earliest];
         if let Some(mut packet) = source.next.take()

@@ -12,11 +12,18 @@ use bareclip_core::{
 };
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::{
-    color::TransferCharacteristic, ffi, format::context::Input, media::Type,
+    Packet,
+    color::TransferCharacteristic,
+    ffi,
+    format::{
+        context::Input,
+        stream::{Disposition, Stream},
+    },
+    media::Type,
     util::rational::Rational,
 };
 
-use crate::{error::MediaError, tags, turn::Orientation};
+use crate::{error::MediaError, preview::seek_to_seconds, tags, turn::Orientation};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoInfo {
@@ -139,21 +146,74 @@ pub(crate) fn to_time_base(rational: Rational) -> TimeBase {
 }
 
 /// The real video in a file. An MP3's cover art is stored as a one-picture video, but it isn't one.
-fn video_stream_of(
-    input: &ffmpeg::format::context::Input,
-) -> Option<ffmpeg::format::stream::Stream<'_>> {
-    input.streams().find(|stream| {
-        stream.parameters().medium() == Type::Video
-            && !stream
-                .disposition()
-                .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
-    })
+/// Of several, it is the first the file says to show by default, or the first of all. Everything
+/// that reads a picture asks here, so one track's details never go with another's frames.
+pub(crate) fn video_stream_of(input: &Input) -> Option<Stream<'_>> {
+    input
+        .streams()
+        .filter(|stream| {
+            stream.parameters().medium() == Type::Video
+                && !stream.disposition().contains(Disposition::ATTACHED_PIC)
+        })
+        .min_by_key(|stream| !stream.disposition().contains(Disposition::DEFAULT))
+}
+
+/// Where a file's own clock is when its sound starts, in seconds. A transport stream's usually
+/// starts at 1.4. A file with a picture goes by its own clock throughout, so this is zero for one.
+pub(crate) fn sound_clock_start(input: &Input) -> f64 {
+    if video_stream_of(input).is_some() {
+        return 0.0;
+    }
+    // SAFETY: the context is live, and this reads one plain field, which is far below zero when
+    // the file doesn't say.
+    let start = unsafe { (*input.as_ptr()).start_time };
+    start.max(0) as f64 / f64::from(ffi::AV_TIME_BASE)
+}
+
+/// How long a file is. FFmpeg takes a transport stream to end about where its last packet starts,
+/// which can hold a third of a second of sound, so the end of one with only sound is read.
+pub(crate) fn length_of(input: &mut Input) -> Ticks {
+    let stated = Ticks::from_pts(
+        input.duration().max(0),
+        TimeBase {
+            num: 1,
+            den: ffi::AV_TIME_BASE,
+        },
+    );
+    if input.format().name() != "mpegts" || video_stream_of(input).is_some() {
+        return stated;
+    }
+    let start = sound_clock_start(input);
+    let stated_end = start + stated.as_seconds();
+    if seek_to_seconds(input, stated_end - 1.0).is_err() {
+        return stated;
+    }
+    let bases: Vec<Option<f64>> = input
+        .streams()
+        .map(|stream| {
+            (stream.parameters().medium() == Type::Audio).then(|| f64::from(stream.time_base()))
+        })
+        .collect();
+    let mut end = stated_end;
+    let mut packet = Packet::empty();
+    while packet.read(input).is_ok() {
+        if let Some(Some(base)) = bases.get(packet.stream())
+            && let Some(pts) = packet.pts()
+        {
+            let packet_end = (pts as f64 + packet.duration() as f64) * base;
+            // A damaged time can be thousands of years on.
+            if packet_end < stated_end + 1.0 {
+                end = end.max(packet_end);
+            }
+        }
+    }
+    Ticks::from_seconds(end - start)
 }
 
 pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
     crate::init()?;
     let size_bytes = std::fs::metadata(path)?.len();
-    let input = crate::open::input(path)?;
+    let mut input = crate::open::input(path)?;
     let still = is_image_format(input.format().name());
 
     let video = match video_stream_of(&input) {
@@ -233,13 +293,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
         path: path.to_owned(),
         container: input.format().name().to_owned(),
         size_bytes,
-        duration: Ticks::from_pts(
-            input.duration().max(0),
-            TimeBase {
-                num: 1,
-                den: ffi::AV_TIME_BASE,
-            },
-        ),
+        duration: length_of(&mut input),
         video,
         audio,
     })
@@ -271,9 +325,7 @@ pub fn scan_frames(
 ) -> Result<FrameIndex, MediaError> {
     crate::init()?;
     let mut input = crate::open::input(path)?;
-    let video_index = input
-        .streams()
-        .best(Type::Video)
+    let video_index = video_stream_of(&input)
         .ok_or(MediaError::NoVideoStream)?
         .index();
     let duration = input.duration().max(1);
@@ -284,6 +336,7 @@ pub fn scan_frames(
     discard_other_streams(&mut input, &[video_index]);
 
     let mut frames: Vec<FrameEntry> = Vec::new();
+    let mut stated_dts = Vec::new();
     for (stream, packet) in input.packets() {
         if stream.index() != video_index {
             continue;
@@ -293,10 +346,11 @@ pub fn scan_frames(
         };
         frames.push(FrameEntry {
             pts,
-            dts: packet.dts().unwrap_or(pts),
+            dts: pts,
             duration: packet.duration(),
             keyframe: packet.is_key(),
         });
+        stated_dts.push(packet.dts());
         if frames.len().is_multiple_of(256) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(MediaError::Cancelled);
@@ -312,7 +366,25 @@ pub fn scan_frames(
     }
 
     fill_missing_durations(&mut frames);
+    set_decode_times(&mut frames, &stated_dts);
     Ok(FrameIndex::new(frames))
+}
+
+/// Gives frames, in the order they are stored, the decode times the file states. Matroska states
+/// none for the first few when some are stored out of order. Those have to come before the frame
+/// stored next, and never after the frame is shown, so they count back from the first one stated.
+fn set_decode_times(frames: &mut [FrameEntry], stated: &[Option<i64>]) {
+    let mut shown: Vec<i64> = frames.iter().map(|frame| frame.pts).collect();
+    shown.sort_unstable();
+    for position in (0..frames.len()).rev() {
+        let pts = frames[position].pts;
+        frames[position].dts = stated[position].unwrap_or_else(|| {
+            frames.get(position + 1).map_or(pts, |next| {
+                let gap = (shown[position + 1] - shown[position]).max(1);
+                (next.dts - gap).min(pts)
+            })
+        });
+    }
 }
 
 /// Some containers leave frame durations out. The gap to the next shown frame is
@@ -424,6 +496,27 @@ mod tests {
         assert_eq!(frames[2].duration, 30);
         assert_eq!(frames[1].duration, 50);
         assert_eq!(frames[3].duration, 50);
+    }
+
+    #[test]
+    fn missing_decode_times_count_back_from_the_first_one_stated() {
+        let mut frames = [0, 100, 33, 67, 200, 133].map(|pts| entry(pts, 33));
+
+        set_decode_times(
+            &mut frames,
+            &[None, None, None, Some(0), Some(33), Some(67)],
+        );
+
+        assert_eq!(frames.map(|frame| frame.dts), [-100, -67, -33, 0, 33, 67]);
+    }
+
+    #[test]
+    fn frames_stored_in_order_with_no_decode_times_are_decoded_as_they_are_shown() {
+        let mut frames = [0, 33, 67, 100].map(|pts| entry(pts, 40));
+
+        set_decode_times(&mut frames, &[None; 4]);
+
+        assert_eq!(frames.map(|frame| frame.dts), [0, 33, 67, 100]);
     }
 
     #[test]

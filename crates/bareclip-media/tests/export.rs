@@ -13,7 +13,10 @@ use bareclip_core::{
     timeline::MediaId,
     tracks::{TrackTarget, Tracks},
 };
-use bareclip_media::{ExportPart, ExportRequest, MediaError, export, plan_export, probe};
+use bareclip_media::{
+    DecodeStep, ExportPart, ExportRequest, MediaError, PictureReader, VideoPreview, export,
+    export_picture_only, join_picture_and_sound, plan_export, probe, read_cover, scan_frames,
+};
 use common::*;
 
 fn expected(frames: std::ops::Range<u32>) -> Vec<u32> {
@@ -1108,4 +1111,188 @@ fn sound_follows_the_top_clip_across_tracks() {
         let sound = track.samples.len() as f64 / f64::from(track.rate);
         assert!((sound - picture).abs() < 0.05, "{sound} and {picture}");
     }
+}
+
+#[test]
+fn b_frames_copied_from_the_very_start_keep_their_order_and_times() {
+    // Matroska doesn't say when its first few pictures are decoded.
+    let input = b_frames_two_tracks_mkv();
+    for (extension, mode) in [
+        ("mkv", CutMode::FrameExact),
+        ("mkv", CutMode::Keyframe),
+        ("mp4", CutMode::FrameExact),
+    ] {
+        let output = output_path(&format!("bframes-start-{mode:?}"), extension);
+
+        let report = run_export(&input, &output, vec![range(0.0, 3.2)], mode);
+
+        assert!(report.copied_frames > 60, "{report:?}");
+        let frames = decode_video(&output);
+        let shown = numbers(&frames);
+        assert!(shown.len() >= 96, "{extension}, {mode:?}: {shown:?}");
+        assert_eq!(shown, expected(0..shown.len() as u32), "{extension}");
+        for frame in &frames {
+            let wanted = f64::from(frame.number) / FPS as f64;
+            assert!(
+                (frame.seconds - wanted).abs() < 0.002,
+                "{extension}, {mode:?}: frame {} is at {} s",
+                frame.number,
+                frame.seconds
+            );
+        }
+        assert_all_identical(&input, &output, copied_frames(&input, 0, 96));
+    }
+}
+
+#[test]
+fn b_frames_from_the_very_start_keep_their_order_under_new_sound() {
+    let input = b_frames_two_tracks_mkv();
+    for extension in ["mkv", "mp4"] {
+        let picture = output_path("bframes-picture", extension);
+        let output = output_path("bframes-new-sound", extension);
+        let job = ExportRequest {
+            output: picture.clone(),
+            parts: parts_of(&input, vec![range(0.0, 3.2)]),
+            mode: CutMode::FrameExact,
+        };
+        export_picture_only(&job, &AtomicBool::new(false), &|_| {}).expect("it exports");
+
+        join_picture_and_sound(&picture, &beeps_44k_m4a(), &output).expect("they join");
+
+        let frames = decode_video(&output);
+        assert_eq!(numbers(&frames), expected(0..96), "{extension}");
+        for frame in &frames {
+            let wanted = f64::from(frame.number) / FPS as f64;
+            assert!((frame.seconds - wanted).abs() < 0.002, "{frame:?}");
+        }
+    }
+}
+
+/// Where each packet of each stream is in the file, in the file's order, with its time.
+fn packets_in_order(path: &Path) -> Vec<(usize, f64)> {
+    let mut input = ffmpeg_next::format::input(path).expect("it opens");
+    let mut packets: Vec<(isize, usize, f64)> = input
+        .packets()
+        .filter_map(|(stream, packet)| {
+            let time = packet.dts()? as f64 * f64::from(stream.time_base());
+            Some((packet.position(), stream.index(), time))
+        })
+        .collect();
+    packets.sort_by_key(|(position, ..)| *position);
+    packets
+        .into_iter()
+        .map(|(_, stream, time)| (stream, time))
+        .collect()
+}
+
+#[test]
+fn new_sound_is_woven_with_a_picture_that_has_a_timecode() {
+    let picture = output_path("timecode-picture", "mp4");
+    let output = output_path("timecode-new-sound", "mp4");
+    let job = ExportRequest {
+        output: picture.clone(),
+        parts: parts_of(&timecode_mp4(), vec![range(0.0, 30.0)]),
+        mode: CutMode::FrameExact,
+    };
+    export_picture_only(&job, &AtomicBool::new(false), &|_| {}).expect("it exports");
+    let streams = ffmpeg_next::format::input(&picture)
+        .expect("it opens")
+        .streams()
+        .count();
+    assert_eq!(streams, 2, "the timecode comes along");
+
+    join_picture_and_sound(&picture, &long_tone_m4a(), &output).expect("they join");
+
+    // Reading along the file, the picture and the sound never get far apart.
+    let mut reached = [0.0_f64; 2];
+    let mut furthest = 0.0_f64;
+    for (stream, time) in packets_in_order(&output) {
+        if stream < 2 {
+            reached[stream] = time;
+            furthest = furthest.max((reached[0] - reached[1]).abs());
+        }
+    }
+    assert!(reached[0] > 29.0 && reached[1] > 29.0, "{reached:?}");
+    assert!(furthest < 1.5, "they are {furthest} s apart in the file");
+}
+
+/// Everything that reads a video's picture, each giving the size it finds.
+fn sizes_read(path: &Path) -> Vec<(&'static str, (u32, u32))> {
+    let info = probe(path).expect("it can be read").video;
+    let mut sizes = vec![("described", (info.width, info.height))];
+
+    let frame = match VideoPreview::open(path, 4096, 4096)
+        .and_then(|mut preview| preview.next_step(None))
+        .expect("it plays")
+    {
+        DecodeStep::Frame(frame) => frame,
+        other => panic!("{other:?}"),
+    };
+    sizes.push(("played", (frame.width, frame.height)));
+
+    let picture = PictureReader::open(path)
+        .and_then(|mut reader| reader.next_picture())
+        .expect("it can be redrawn")
+        .expect("it has a picture");
+    sizes.push(("redrawn", (picture.view().width, picture.view().height)));
+
+    bareclip_media::read_strip_pictures(
+        path,
+        seconds(0.1),
+        seconds(1.0),
+        (4096, 4096),
+        &AtomicBool::new(false),
+        |picture| sizes.push(("small pictures", (picture.width, picture.height))),
+    )
+    .expect("its small pictures can be read");
+
+    let output = output_path("one-of-two", "mkv");
+    run_export(path, &output, vec![range(0.0, 2.0)], CutMode::Keyframe);
+    let copied = probe(&output).expect("it can be read").video;
+    sizes.push(("copied", (copied.width, copied.height)));
+    sizes
+}
+
+#[test]
+fn a_file_with_two_pictures_is_read_from_the_one_it_is_described_by() {
+    for (path, size, frames) in [
+        (two_pictures_mkv(None), (320, 180), 60),
+        (two_pictures_mkv(Some(0)), (320, 180), 60),
+        (two_pictures_mkv(Some(1)), (640, 360), 75),
+        (covered_mp4(), (320, 180), 90),
+    ] {
+        let sizes = sizes_read(&path);
+        assert_eq!(sizes.len(), 5, "{sizes:?}");
+        assert!(
+            sizes.iter().all(|(_, found)| *found == size),
+            "{}: {sizes:?}",
+            path.display()
+        );
+        assert_eq!(index_of(&path).frames().len(), frames);
+    }
+}
+
+#[test]
+fn a_songs_cover_is_never_taken_for_its_picture() {
+    let song = output_path("covered-song", "m4a");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(beeps_44k_m4a())
+        .arg("-i")
+        .arg(covered_mp4())
+        .args(["-map", "0:a", "-map", "1:v:1", "-c", "copy"])
+        .args(["-disposition:v:0", "attached_pic"])
+        .arg(&song)
+        .status()
+        .expect("ffmpeg is on PATH");
+    assert!(status.success());
+    assert!(read_cover(&song).expect("it can be read").is_some());
+
+    assert!(probe(&song).expect("it can be read").is_sound_only());
+    let frames = scan_frames(&song, &AtomicBool::new(false), |_| {});
+    assert!(matches!(frames, Err(MediaError::NoVideoStream)));
+    assert!(matches!(
+        VideoPreview::open(&song, 320, 180),
+        Err(MediaError::NoVideoStream)
+    ));
 }

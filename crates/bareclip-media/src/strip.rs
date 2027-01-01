@@ -8,13 +8,13 @@ use std::{
 
 use bareclip_core::time::Ticks;
 use ffmpeg_next as ffmpeg;
-use ffmpeg_next::{Discard, Packet, codec, frame, media::Type, software::scaling};
+use ffmpeg_next::{Discard, Packet, codec, frame, software::scaling};
 
 use crate::{
     error::MediaError,
     full::{SOUND_CHANNELS, packed_rows},
     preview::{AudioPreview, AudioStep, fit_preview_size},
-    probe::{discard_other_streams, to_time_base},
+    probe::{discard_other_streams, to_time_base, video_stream_of},
     turn::Orientation,
 };
 
@@ -48,10 +48,7 @@ pub fn read_strip_pictures(
 ) -> Result<(), MediaError> {
     crate::init()?;
     let mut input = crate::open::input(path)?;
-    let stream = input
-        .streams()
-        .best(Type::Video)
-        .ok_or(MediaError::NoVideoStream)?;
+    let stream = video_stream_of(&input).ok_or(MediaError::NoVideoStream)?;
     let index = stream.index();
     let time_base = to_time_base(stream.time_base());
     let orientation = Orientation::of_stream(&stream);

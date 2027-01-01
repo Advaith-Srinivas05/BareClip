@@ -8,10 +8,13 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use bareclip_core::time::{Ticks, TimeBase};
-use ffmpeg_next::{self as ffmpeg, Packet, codec, encoder, ffi, format, media::Type};
+use bareclip_core::time::Ticks;
+use ffmpeg_next::{
+    self as ffmpeg, Packet, codec, codec::packet::side_data::Type as SideData, encoder, ffi,
+    format, format::stream::Disposition, media::Type,
+};
 
-use crate::{error::MediaError, tags};
+use crate::{error::MediaError, probe::length_of, tags};
 
 mod boxes;
 
@@ -94,20 +97,35 @@ fn rate_of(rational: ffmpeg::Rational) -> f64 {
     }
 }
 
+/// The name of a sound track in an M4A, whose only place for it is the name of what handles the
+/// track. Most programs put their own there, such as "SoundHandler" or "Core Media Audio".
+fn name_in_m4a(metadata: &ffmpeg::DictionaryRef) -> Option<String> {
+    tags::tag(metadata, "handler_name").filter(|name| {
+        let name = name.to_lowercase();
+        !name.trim().is_empty() && !name.contains("handle") && !name.contains("media")
+    })
+}
+
+/// Where an Ogg or Opus file keeps the tags other kinds keep on the file itself: on its sound.
+fn tagged_stream(input: &format::context::Input) -> Option<usize> {
+    let is_sound = |stream: &format::stream::Stream| stream.parameters().medium() == Type::Audio;
+    (input.format().name() == "ogg")
+        .then(|| input.streams().find(is_sound))
+        .flatten()
+        .map(|stream| stream.index())
+}
+
 /// Reads everything the info panel shows. It reads only the file's header, so it is quick, but
 /// it runs off the interface's thread anyway.
 pub fn read_details(path: &Path) -> Result<MediaDetails, MediaError> {
     crate::init()?;
     let size_bytes = std::fs::metadata(path)?.len();
-    let input = crate::open::input(path)?;
+    let mut input = crate::open::input(path)?;
     let container = input.format().description().to_owned();
-    let duration = Ticks::from_pts(
-        input.duration().max(0),
-        TimeBase {
-            num: 1,
-            den: ffi::AV_TIME_BASE,
-        },
-    );
+    let duration = length_of(&mut input);
+    let song = tagged_stream(&input);
+    let is_m4a =
+        tags::tag(&input.metadata(), "major_brand").is_some_and(|brand| brand.trim_end() == "M4A");
     // SAFETY: the context is live for this whole function.
     let bit_rate = unsafe { (*input.as_ptr()).bit_rate };
     let mut streams = Vec::new();
@@ -121,11 +139,7 @@ pub fn read_details(path: &Path) -> Result<MediaDetails, MediaError> {
         let stream_bit_rate = u64::try_from(raw.bit_rate).ok().filter(|rate| *rate > 0);
         let metadata = stream.metadata();
         match parameters.medium() {
-            Type::Video
-                if !stream
-                    .disposition()
-                    .contains(format::stream::Disposition::ATTACHED_PIC) =>
-            {
+            Type::Video if !stream.disposition().contains(Disposition::ATTACHED_PIC) => {
                 let average = rate_of(stream.avg_frame_rate());
                 let base = rate_of(stream.rate());
                 // SAFETY: the format is one of FFmpeg's own, or none, which gives null.
@@ -185,7 +199,14 @@ pub fn read_details(path: &Path) -> Result<MediaDetails, MediaError> {
                     layout,
                     sample_rate: raw.sample_rate.max(0) as u32,
                     bit_rate: stream_bit_rate,
-                    name: tags::tag(&metadata, "title").or_else(|| tags::tag(&metadata, "name")),
+                    name: if song == Some(stream.index()) {
+                        // Its title is the song's.
+                        None
+                    } else {
+                        tags::tag(&metadata, "title")
+                            .or_else(|| tags::tag(&metadata, "name"))
+                            .or_else(|| is_m4a.then(|| name_in_m4a(&metadata)).flatten())
+                    },
                     language: tags::tag(&metadata, "language").filter(|language| language != "und"),
                 });
             }
@@ -193,7 +214,11 @@ pub fn read_details(path: &Path) -> Result<MediaDetails, MediaError> {
             _ => {}
         }
     }
-    let mut tags: Vec<(String, String)> = tags::entries(&input.metadata())
+    let song = song.and_then(|index| input.stream(index));
+    let on_sound = song.as_ref().map(|stream| stream.metadata());
+    let on_file = input.metadata();
+    let mut tags: Vec<(String, String)> = tags::entries(&on_file)
+        .chain(on_sound.iter().flat_map(tags::entries))
         .map(|(key, value)| {
             let shown = |text: &CStr| text.to_string_lossy().into_owned();
             (shown(key), shown(value))
@@ -304,8 +329,13 @@ fn copy_with_tags(
     let muxer = guess_muxer(source)?;
     let mut output = crate::open::output_as(copy, &muxer)?;
 
+    let song = tagged_stream(&input);
     let mut places = Vec::new();
     for stream in input.streams() {
+        if song.is_some() && stream.disposition().contains(Disposition::ATTACHED_PIC) {
+            // FFmpeg reads a song's cover from Ogg and can't write it back.
+            return Err(MediaError::TagsLost(vec!["cover picture".to_owned()]));
+        }
         // SAFETY: the stream is live, and `discard` is a plain field.
         let hidden = unsafe { (*stream.as_ptr()).discard } == ffi::AVDiscard::AVDISCARD_ALL;
         if hidden {
@@ -320,7 +350,11 @@ fn copy_with_tags(
         added.set_time_base(stream.time_base());
         added.set_avg_frame_rate(stream.avg_frame_rate());
         added.set_rate(stream.rate());
-        added.set_metadata(tags::copy_of(&stream.metadata(), |_| true));
+        let mut metadata = tags::copy_of(&stream.metadata(), |_| true);
+        if song == Some(stream.index()) {
+            apply_changes(&mut metadata, changes);
+        }
+        added.set_metadata(metadata);
         // SAFETY: both streams are live, and these are plain fields the muxer reads.
         unsafe {
             (*added.as_mut_ptr()).disposition = (*stream.as_ptr()).disposition;
@@ -344,17 +378,18 @@ fn copy_with_tags(
         tags::set_title(&mut added, title);
     }
     let mut metadata = tags::copy_of(&input.metadata(), |_| true);
-    if let Some(artist) = &changes.artist {
-        set_or_remove(&mut metadata, "artist", artist);
-    }
-    if let Some(time) = &changes.creation_time {
-        set_or_remove(&mut metadata, "creation_time", time);
+    if song.is_none() {
+        apply_changes(&mut metadata, changes);
     }
     output.set_metadata(metadata);
     output.write_header()?;
     let output_bases: Vec<ffmpeg::Rational> =
         output.streams().map(|stream| stream.time_base()).collect();
 
+    let is_vorbis = song
+        .and_then(|index| input.stream(index))
+        .is_some_and(|stream| stream.parameters().id() == codec::Id::VORBIS);
+    let mut first_time = None;
     let mut packet = Packet::empty();
     let mut last_report = 0.0;
     loop {
@@ -372,6 +407,15 @@ fn copy_with_tags(
         };
         let read_to = packet.position();
         packet.set_stream(place);
+        if is_vorbis && song == Some(index) {
+            // FFmpeg counts the first packet, which only readies the decoder, as before zero and
+            // gives the last its whole length. Ogg's own times do neither, and a copy without
+            // them would play on past the end.
+            let first = *first_time.get_or_insert(packet.pts().unwrap_or(0).min(0));
+            packet.set_pts(packet.pts().map(|time| time - first));
+            packet.set_dts(packet.dts().map(|time| time - first));
+            packet.set_duration(packet.duration() - left_off_the_end(&packet));
+        }
         packet.rescale_ts(from, output_bases[place]);
         packet.set_position(-1);
         packet.write_interleaved(&mut output)?;
@@ -386,6 +430,15 @@ fn copy_with_tags(
     output.write_trailer()?;
     progress(1.0);
     Ok(())
+}
+
+/// How many of a packet's last samples aren't to be heard, as when a song ends partway through it.
+fn left_off_the_end(packet: &Packet) -> i64 {
+    packet
+        .side_data()
+        .filter(|side| side.kind() == SideData::SkipSamples)
+        .find_map(|side| side.data().get(4..8)?.try_into().ok())
+        .map_or(0, |samples| i64::from(u32::from_le_bytes(samples)))
 }
 
 /// Every tag of a file, each with the stream it is on, or none for the file's own, and what else
@@ -474,6 +527,15 @@ fn lost_tags(source: &Path, copy: &Path, changes: &TagChanges) -> Result<Vec<Str
     lost.sort();
     lost.dedup();
     Ok(lost)
+}
+
+fn apply_changes(metadata: &mut ffmpeg::Dictionary, changes: &TagChanges) {
+    if let Some(artist) = &changes.artist {
+        set_or_remove(metadata, "artist", artist);
+    }
+    if let Some(time) = &changes.creation_time {
+        set_or_remove(metadata, "creation_time", time);
+    }
 }
 
 fn set_or_remove(metadata: &mut ffmpeg::Dictionary, key: &str, value: &str) {

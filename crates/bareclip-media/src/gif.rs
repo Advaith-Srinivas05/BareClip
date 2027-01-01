@@ -11,12 +11,12 @@ use std::{
 
 use bareclip_core::picture::{ColorFormat, Yuv420};
 use ffmpeg_next as ffmpeg;
-use ffmpeg_next::{Rational, codec, encoder, ffi, format, format::Pixel, frame, software::scaling};
+use ffmpeg_next::{Rational, codec, encoder, ffi, format::Pixel, frame, software::scaling};
 
 use crate::{
     error::MediaError,
     export::{claim_file, claim_temporary},
-    full::{VideoSettings, coefficients_of, packed_rows},
+    full::{VideoSettings, coefficients_of, packed_rows, write_finished},
 };
 
 /// How finely colours are counted, per channel of red, green and blue.
@@ -509,11 +509,11 @@ impl GifWriter {
                 paletted.set_pts(Some(pts));
                 pts += 1;
                 encoder.send_frame(&paletted)?;
-                drain(&mut encoder, &mut output, time_base, stream_time_base)?;
+                write_finished(&mut encoder, 0, time_base, stream_time_base, &mut output)?;
             }
         }
         encoder.send_eof()?;
-        drain(&mut encoder, &mut output, time_base, stream_time_base)?;
+        write_finished(&mut encoder, 0, time_base, stream_time_base, &mut output)?;
         output.write_trailer()?;
         Ok(())
     }
@@ -535,21 +535,6 @@ fn write_palette(frame: &mut frame::Video, palette: &[[u8; 3]]) -> Result<(), Me
         *entry = 0xff00_0000 | u32::from(*r) << 16 | u32::from(*g) << 8 | u32::from(*b);
     }
     entries[usize::from(SEE_THROUGH)] = 0;
-    Ok(())
-}
-
-fn drain(
-    encoder: &mut encoder::Video,
-    output: &mut format::context::Output,
-    from: Rational,
-    to: Rational,
-) -> Result<(), MediaError> {
-    let mut packet = ffmpeg::Packet::empty();
-    while encoder.receive_packet(&mut packet).is_ok() {
-        packet.set_stream(0);
-        packet.rescale_ts(from, to);
-        packet.write_interleaved(output)?;
-    }
     Ok(())
 }
 

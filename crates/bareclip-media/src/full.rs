@@ -11,7 +11,6 @@ use ffmpeg_next::{
     ChannelLayout, Dictionary, Packet, Rational, codec, color, decoder, encoder, ffi, format,
     format::Pixel,
     frame,
-    media::Type,
     software::scaling,
     util::format::sample::{Sample, Type as SampleType},
 };
@@ -22,7 +21,7 @@ use crate::{
     export::claim_temporary,
     media_foundation::OpenEncoder,
     preview::{seek_to_seconds, threaded_context},
-    probe::{discard_other_streams, to_time_base},
+    probe::{discard_other_streams, to_time_base, video_stream_of},
     turn::Orientation,
 };
 
@@ -138,10 +137,7 @@ impl PictureReader {
     pub fn open(path: &Path) -> Result<Self, MediaError> {
         crate::init()?;
         let mut input = crate::open::input(path)?;
-        let stream = input
-            .streams()
-            .best(Type::Video)
-            .ok_or(MediaError::NoVideoStream)?;
+        let stream = video_stream_of(&input).ok_or(MediaError::NoVideoStream)?;
         let video_index = stream.index();
         let time_base = stream.time_base();
         let orientation = Orientation::of_stream(&stream);
@@ -523,18 +519,46 @@ fn encodes(name: &str, settings: &VideoSettings, b_frames: bool) -> bool {
     collect(&mut encoder).is_some_and(|more| written + more > 0)
 }
 
+/// Takes the next packet an encoder has finished. `false` means it has no more, for now or at
+/// the end. Anything else it says is a failure.
+pub(crate) fn next_finished(
+    encoder: &mut encoder::Encoder,
+    packet: &mut Packet,
+) -> Result<bool, ffmpeg::Error> {
+    match encoder.receive_packet(packet) {
+        Ok(()) => Ok(true),
+        Err(ffmpeg::Error::Eof) => Ok(false),
+        Err(ffmpeg::Error::Other { errno }) if errno == ffi::EAGAIN => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Takes what an encoder has finished. The number of pieces, or `None` if it failed.
-pub(crate) fn collect(encoder: &mut encoder::Video) -> Option<usize> {
+pub(crate) fn collect(encoder: &mut encoder::Encoder) -> Option<usize> {
     let mut packet = Packet::empty();
     let mut taken = 0;
-    loop {
-        match encoder.receive_packet(&mut packet) {
-            Ok(()) => taken += 1,
-            Err(ffmpeg::Error::Eof) => return Some(taken),
-            Err(ffmpeg::Error::Other { errno }) if errno == ffi::EAGAIN => return Some(taken),
-            Err(_) => return None,
-        }
+    while next_finished(encoder, &mut packet).ok()? {
+        taken += 1;
     }
+    Some(taken)
+}
+
+/// Writes whatever an encoder has finished to one stream of a file, given the time bases either
+/// side.
+pub(crate) fn write_finished(
+    encoder: &mut encoder::Encoder,
+    stream: usize,
+    from: Rational,
+    to: Rational,
+    output: &mut format::context::Output,
+) -> Result<(), MediaError> {
+    let mut packet = Packet::empty();
+    while next_finished(encoder, &mut packet)? {
+        packet.set_stream(stream);
+        packet.rescale_ts(from, to);
+        packet.write_interleaved(output)?;
+    }
+    Ok(())
 }
 
 fn open_sound_encoder() -> Result<encoder::Audio, ffmpeg::Error> {
@@ -626,13 +650,7 @@ impl SoundOutput {
         output: &mut format::context::Output,
     ) -> Result<(), MediaError> {
         let from = Rational(1, SOUND_RATE as i32);
-        let mut packet = Packet::empty();
-        while self.encoder.receive_packet(&mut packet).is_ok() {
-            packet.set_stream(self.stream);
-            packet.rescale_ts(from, time_base);
-            packet.write_interleaved(output)?;
-        }
-        Ok(())
+        write_finished(&mut self.encoder, self.stream, from, time_base, output)
     }
 }
 
@@ -824,18 +842,17 @@ impl VideoWriter {
     }
 
     fn drain_video(&mut self) -> Result<(), MediaError> {
-        let (from, to) = (self.video_time_base, self.stream_time_base);
-        let mut packet = Packet::empty();
-        while self.encoder.receive_packet(&mut packet).is_ok() {
-            packet.set_stream(0);
-            packet.rescale_ts(from, to);
-            let output = self
-                .output
-                .as_mut()
-                .ok_or(MediaError::Ffmpeg(ffmpeg::Error::InvalidData))?;
-            packet.write_interleaved(output)?;
-        }
-        Ok(())
+        let output = self
+            .output
+            .as_mut()
+            .ok_or(MediaError::Ffmpeg(ffmpeg::Error::InvalidData))?;
+        write_finished(
+            &mut self.encoder,
+            0,
+            self.video_time_base,
+            self.stream_time_base,
+            output,
+        )
     }
 
     fn send_picture(&mut self) -> Result<(), MediaError> {
@@ -990,6 +1007,26 @@ mod tests {
     fn hardware_is_tried_before_software_for_whole_videos() {
         assert_eq!(H264_ENCODERS[0], "h264_nvenc");
         assert_eq!(H264_ENCODERS[H264_ENCODERS.len() - 1], "libopenh264");
+    }
+
+    #[test]
+    fn an_encoder_that_fails_is_never_taken_to_have_finished() {
+        crate::init().expect("FFmpeg starts");
+        // One that was never opened refuses everything asked of it.
+        let mut broken = codec::context::Context::new()
+            .encoder()
+            .video()
+            .expect("it can be set up");
+        let mut packet = Packet::empty();
+        assert!(next_finished(&mut broken, &mut packet).is_err());
+        assert_eq!(collect(&mut broken), None);
+
+        // A working one has nothing yet, then its packets, then no more.
+        let mut working = open_sound_encoder().expect("it opens");
+        assert_eq!(collect(&mut working), Some(0));
+        working.send_eof().expect("it can end");
+        assert_eq!(next_finished(&mut working, &mut packet), Ok(false));
+        assert_eq!(next_finished(&mut working, &mut packet), Ok(false));
     }
 
     #[test]

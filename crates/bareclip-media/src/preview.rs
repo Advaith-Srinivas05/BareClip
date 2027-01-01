@@ -19,7 +19,7 @@ use ffmpeg_next::{
 use crate::{
     error::MediaError,
     full::{SOUND_CHANNELS, coefficients_of, is_full_range, matrix_of, packed_rows},
-    probe::{discard_other_streams, to_time_base},
+    probe::{discard_other_streams, sound_clock_start, to_time_base, video_stream_of},
     turn::Orientation,
 };
 
@@ -144,10 +144,7 @@ impl VideoPreview {
     pub fn open(path: &Path, max_width: u32, max_height: u32) -> Result<Self, MediaError> {
         crate::init()?;
         let mut input = crate::open::input(path)?;
-        let stream = input
-            .streams()
-            .best(Type::Video)
-            .ok_or(MediaError::NoVideoStream)?;
+        let stream = video_stream_of(&input).ok_or(MediaError::NoVideoStream)?;
         let video_index = stream.index();
         let time_base = stream.time_base();
         let orientation = Orientation::of_stream(&stream);
@@ -413,6 +410,8 @@ pub struct AudioPreview {
     /// Tracks, with their stream positions in the file.
     tracks: Vec<(usize, AudioTrackDecoder)>,
     sample_rate: u32,
+    /// Where the file's own clock is when the sound starts, in seconds.
+    clock_start: f64,
     sent_eof: bool,
 }
 
@@ -441,6 +440,7 @@ impl AudioPreview {
                 },
             ));
         }
+        let clock_start = sound_clock_start(&input);
         let keep: Vec<usize> = tracks.iter().map(|(index, _)| *index).collect();
         discard_other_streams(&mut input, &keep);
 
@@ -448,6 +448,7 @@ impl AudioPreview {
             input,
             tracks,
             sample_rate,
+            clock_start,
             sent_eof: false,
         })
     }
@@ -469,14 +470,16 @@ impl AudioPreview {
         } else {
             start
         };
-        (duration > 0).then(|| (start as f64 + duration as f64) / f64::from(ffi::AV_TIME_BASE))
+        (duration > 0).then(|| {
+            (start as f64 + duration as f64) / f64::from(ffi::AV_TIME_BASE) - self.clock_start
+        })
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), MediaError> {
         if self.tracks.is_empty() {
             return Ok(());
         }
-        seek_to_seconds(&mut self.input, seconds)?;
+        seek_to_seconds(&mut self.input, seconds + self.clock_start)?;
         for (_, track) in &mut self.tracks {
             track.decoder.flush();
             track.resampler = None;
@@ -592,7 +595,7 @@ impl AudioPreview {
         }
 
         let pts = decoded.timestamp().unwrap_or_default();
-        let seconds = f64::from(track.time_base) * pts as f64;
+        let seconds = f64::from(track.time_base) * pts as f64 - self.clock_start;
         let mut start_frame = (seconds * f64::from(sample_rate)).round() as i64;
 
         let mut converted = frame::Audio::empty();

@@ -5,6 +5,7 @@ mod common;
 
 use std::{
     fs,
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -117,4 +118,43 @@ fn a_sound_export_keeps_a_source_with_its_working_files_name() {
         .duration
         .as_seconds();
     assert!((length - 2.0).abs() < 0.1, "{length}");
+}
+
+#[test]
+fn an_export_that_cant_take_its_name_leaves_no_working_files() {
+    let folder = folder_of("held", &[]);
+    let parts = parts_of(&h264_mp4(), vec![range(0.0, 1.0)]);
+    let videos = [probe(&parts[0].input).expect("it can be read")];
+    let sound = SoundPlan::as_recorded(&parts, &videos);
+    let request = |parts| ExportRequest {
+        output: folder.join("trip.mp4"),
+        parts,
+        mode: CutMode::FrameExact,
+    };
+    let mut redrawn = parts_of(&different_size_mp4(), vec![range(0.0, 1.0)]);
+    redrawn.extend(parts.clone());
+    let output = folder.join("trip.mp4");
+    fs::write(&output, "earlier").expect("it can be written");
+    // Open in another program that lets nobody replace it.
+    let held = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&output)
+        .expect("it opens");
+
+    let go = AtomicBool::new(false);
+    export_project(&request(parts.clone()), &go, &|_| {}).expect_err("copied");
+    export_project(&request(redrawn), &go, &|_| {}).expect_err("redrawn");
+    export_with_new_sound(&request(parts.clone()), &sound, &go, &|_| {}).expect_err("new sound");
+    let silent = SoundPlan::default();
+    export_with_new_sound(&request(parts), &silent, &go, &|_| {}).expect_err("no sound");
+    export_sound_only(&sound, &output, &go, &|_| {}).expect_err("only sound");
+
+    drop(held);
+    let names: Vec<_> = fs::read_dir(&folder)
+        .expect("the folder can be read")
+        .map(|entry| entry.expect("it is listed").file_name())
+        .collect();
+    assert_eq!(names, ["trip.mp4"]);
+    assert_eq!(fs::read(&output).expect("it is still there"), b"earlier");
 }

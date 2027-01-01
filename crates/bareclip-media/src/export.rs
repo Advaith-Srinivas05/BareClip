@@ -24,11 +24,11 @@ use ffmpeg_next::{
 use crate::{
     encoders::usable,
     error::MediaError,
-    full::{OPENH264_MOST_BITS, collect},
+    full::{OPENH264_MOST_BITS, collect, next_finished},
     media_foundation::OpenEncoder,
     nal,
     preview::threaded_context,
-    probe::{discard_other_streams, join_problem, probe, to_time_base},
+    probe::{discard_other_streams, join_problem, probe, to_time_base, video_stream_of},
 };
 
 const SEEK_MARGIN_SECONDS: i64 = 2;
@@ -531,7 +531,7 @@ impl SectionWriter<'_> {
             let Some(run) = self.run.as_mut() else {
                 return Ok(());
             };
-            if run.encoder.receive_packet(&mut encoded).is_err() {
+            if !next_finished(&mut run.encoder, &mut encoded)? {
                 return Ok(());
             }
             let Some(pts) = encoded.pts() else {
@@ -615,9 +615,14 @@ impl SectionWriter<'_> {
         Ok(())
     }
 
-    fn write_copied(&mut self, packet: &Packet, writer: &mut Writer) -> Result<(), MediaError> {
+    /// `dts` comes from the table of frames, because the packet itself may not have one.
+    fn write_copied(
+        &mut self,
+        packet: &Packet,
+        dts: i64,
+        writer: &mut Writer,
+    ) -> Result<(), MediaError> {
         let pts = packet.pts().unwrap_or_default();
-        let dts = packet.dts().unwrap_or(pts);
         let (place_pts, place_dts) = writer
             .video_timeline
             .place(self.shown_at(pts), self.to_output(dts));
@@ -772,7 +777,7 @@ fn silent_packets(
         silence.set_pts(Some(sent * frame_size));
         audio.send_frame(&silence)?;
         sent += 1;
-        while audio.receive_packet(&mut encoded).is_ok() {
+        while next_finished(&mut audio, &mut encoded)? {
             packets.push(Packet::copy(encoded.data().unwrap_or_default()));
         }
     }
@@ -1155,7 +1160,8 @@ fn write_group(
                         }
                         match piece {
                             Piece::Copy { .. } => {
-                                section_writer.write_copied(&packet, writer)?;
+                                let dts = frames.frames()[position].dts;
+                                section_writer.write_copied(&packet, dts, writer)?;
                             }
                             Piece::Encode { .. } => {
                                 if let Some(run) = section_writer.run.as_mut() {
@@ -1299,10 +1305,7 @@ pub fn plan_export(
 
 fn load_source_video(path: &Path) -> Result<SourceVideo, MediaError> {
     let input = crate::open::input(path)?;
-    let stream = input
-        .streams()
-        .best(Type::Video)
-        .ok_or(MediaError::NoVideoStream)?;
+    let stream = video_stream_of(&input).ok_or(MediaError::NoVideoStream)?;
     let parameters = stream.parameters();
     // SAFETY: the parameters are live, and this reads one plain integer field.
     let declared = unsafe { (*parameters.as_ptr()).bit_rate };

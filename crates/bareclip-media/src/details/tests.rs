@@ -1065,6 +1065,11 @@ fn a_changed_artist_is_nowhere_in_the_copy() {
 
 /// Two recordings as BareClip writes them, a video with two named sound tracks and a sound.
 fn recordings() -> [PathBuf; 2] {
+    static MADE: std::sync::OnceLock<[PathBuf; 2]> = std::sync::OnceLock::new();
+    MADE.get_or_init(make_recordings).clone()
+}
+
+fn make_recordings() -> [PathBuf; 2] {
     use crate::{
         BgraConverter, Quality, SOUND_CHANNELS, SOUND_RATE, SoundFile, SoundLabel, VideoFormat,
         VideoSettings, VideoWriter,
@@ -1369,4 +1374,131 @@ fn a_cover_or_picture_details_a_copy_would_lose_are_named() {
         lost_tags(&turned, &upright, details).unwrap(),
         ["display matrix"]
     );
+}
+
+/// The names Info gives a file's sound tracks.
+fn names_shown(path: &Path) -> Vec<String> {
+    let streams = read_details(path).unwrap().streams;
+    streams
+        .into_iter()
+        .filter_map(|stream| match stream {
+            StreamDetails::Sound { name, .. } => Some(name.unwrap_or_default()),
+            StreamDetails::Picture { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_sound_tracks_of_bareclips_own_files_show_their_names() {
+    let [video, voice] = recordings();
+    assert_eq!(names_shown(&video), ["PC sound", "Microphone"]);
+    assert_eq!(names_shown(&voice), ["Voice"]);
+
+    // One that isn't a recording is written whole rather than in pieces.
+    let whole = folder().join("whole.m4a");
+    let labels = ["Music", "Speech"].map(|title| crate::SoundLabel {
+        title: Some(title.to_owned()),
+        language: None,
+    });
+    let mut writer = crate::SoundFile::create(&whole, &labels).unwrap();
+    for track in 0..2 {
+        writer.write(track, &[0.1; 9600]).unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(names_shown(&whole), ["Music", "Speech"]);
+
+    // One nobody named only has the name of what wrote it.
+    let unnamed = folder().join("unnamed.m4a");
+    ffmpeg(
+        &["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac"],
+        &unnamed,
+    );
+    assert_eq!(names_shown(&unnamed), [""]);
+}
+
+/// An Ogg or Opus song with tags, which ends partway through a packet.
+fn ogg_song(name: &str, codec: &str) -> PathBuf {
+    let path = folder().join(name);
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000:duration=3.0033",
+            "-c:a",
+            codec,
+            "-metadata",
+            "artist=Old",
+            "-metadata",
+            "title=Song",
+            "-metadata",
+            "album=First",
+            "-metadata",
+            "custom=kept",
+        ],
+        &path,
+    );
+    path
+}
+
+/// Every sample heard in a file.
+fn samples_of(path: &Path) -> Vec<u8> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
+
+#[test]
+fn an_ogg_or_opus_songs_artist_changes_and_its_other_tags_stay() {
+    for (name, codec) in [("song.ogg", "libvorbis"), ("song.opus", "libopus")] {
+        let source = ogg_song(name, codec);
+        let details = read_details(&source).unwrap();
+        assert_eq!(details.tag("artist"), Some("Old"), "{name}");
+        assert_eq!(details.tag("title"), Some("Song"), "{name}");
+
+        for (wanted, shown) in [("Björk", Some("Björk")), ("", None)] {
+            let copy = folder().join(format!("changed-{name}"));
+            change(&source, &copy, &artist(wanted)).unwrap();
+
+            let changed = read_details(&copy).unwrap();
+            assert_eq!(changed.tag("artist"), shown, "{name}");
+            for (key, value) in [("title", "Song"), ("album", "First"), ("custom", "kept")] {
+                assert_eq!(changed.tag(key), Some(value), "{name}");
+            }
+            assert!(samples_of(&copy) == samples_of(&source), "{name}");
+        }
+    }
+}
+
+#[test]
+fn an_ogg_songs_cover_that_a_copy_would_lose_is_named() {
+    // The picture as Ogg keeps it: what it is, its kind and its size, in a tag of its own.
+    let cover = "AAAAAwAAAAlpbWFnZS9wbmcAAAAAAAAAAQAAAAEAAAAYAAAAAAAAAEWJUE5HDQoaCgAAAA1JSERSAAAA\
+                 AQAAAAEIAgAAAJB3U94AAAAMSURBVHicY/jPwAAAAwEBAMn+ku8AAAAASUVORK5CYII=";
+    let plain = ogg_song("plain.ogg", "libvorbis");
+    let source = folder().join("covered.ogg");
+    ffmpeg(
+        &[
+            "-i",
+            plain.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-metadata:s:a:0",
+            &format!("METADATA_BLOCK_PICTURE={cover}"),
+        ],
+        &source,
+    );
+    assert!(crate::read_cover(&source).unwrap().is_some());
+    let copy = folder().join("covered-copy.ogg");
+
+    assert_eq!(
+        change(&source, &copy, &artist("New")).unwrap_err(),
+        "Other details in it would be lost: cover picture."
+    );
+    assert!(!copy.exists());
 }

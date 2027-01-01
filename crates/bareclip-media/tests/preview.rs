@@ -12,7 +12,7 @@ use std::{
 
 use bareclip_media::{
     AudioChunk, AudioPreview, AudioStep, DecodeStep, MediaInfo, PreviewFrame, SoundFile,
-    VideoPreview, probe, read_cover, read_details, read_still, scan_frames,
+    VideoPreview, probe, read_cover, read_details, read_sound_shape, read_still, scan_frames,
 };
 use common::*;
 
@@ -464,4 +464,68 @@ fn a_name_that_isnt_unicode_is_never_a_crash() {
     assert!(SoundFile::create(&path, &[]).is_err());
     assert_eq!(std::fs::read(&path).expect("it is there"), b"not a video");
     std::fs::remove_file(&path).expect("nothing holds on to it");
+}
+
+#[test]
+fn sound_whose_clock_starts_late_is_heard_from_zero_to_the_end_of_the_file() {
+    for (codec, extension) in [
+        ("aac", "ts"),
+        ("ac3", "mts"),
+        ("ac3", "m2ts"),
+        ("aac", "m4a"),
+        ("libmp3lame", "mp3"),
+    ] {
+        let path = beeps_to_the_end(codec, extension);
+        let length = probe(&path).expect("it can be read").duration.as_seconds();
+        assert!((length - 5.0).abs() < 0.05, "{extension} is {length} s");
+        let details = read_details(&path).expect("it can be read");
+        assert_eq!(details.duration.as_seconds(), length, "{extension}");
+
+        let mut preview = AudioPreview::open(&path, 48_000).expect("the audio opens");
+        let starts = beep_starts(&all_chunks(&mut preview), 48_000);
+        assert_eq!(starts.len(), 6, "{extension}: {starts:?}");
+        for (found, wanted) in starts.iter().zip([0.0, 1.0, 2.0, 3.0, 4.0, 4.8]) {
+            assert!((found - wanted).abs() < 0.03, "{extension}: {starts:?}");
+        }
+
+        // Moving to a moment goes by the same clock.
+        preview.seek(3.5).expect("seeking works");
+        let chunks = all_chunks(&mut preview);
+        let first = chunks[0].start_frame as f64 / 48_000.0;
+        assert!((1.0..=3.6).contains(&first), "{extension}: from {first} s");
+        let starts = beep_starts(&chunks, 48_000);
+        let last = starts.last().expect("it beeps");
+        assert!((last - 4.8).abs() < 0.03, "{extension}: {starts:?}");
+
+        let shape = read_sound_shape(&path, &AtomicBool::new(false), |_| {})
+            .expect("the sound can be read")
+            .expect("it was not cancelled");
+        for (from, to, loud) in [(0.0, 0.05, true), (0.3, 0.9, false), (4.85, 4.95, true)] {
+            let peak = shape.peak_between(seconds(from), seconds(to));
+            assert_eq!(peak > 0.5, loud, "{extension}: {peak} at {from} s");
+        }
+    }
+}
+
+#[test]
+fn a_videos_sound_keeps_the_clock_its_picture_goes_by() {
+    let path = output_path("picture-and-sound", "ts");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(h264_mp4())
+        .args(["-c", "copy"])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg is on PATH");
+    assert!(status.success());
+    let begins = match open(&path).next_step(None).expect("it plays") {
+        DecodeStep::Frame(frame) => frame.time.as_seconds(),
+        other => panic!("{other:?}"),
+    };
+    assert!(begins > 1.0, "the picture starts at {begins} s");
+
+    let mut preview = AudioPreview::open(&path, 48_000).expect("the audio opens");
+    let first = all_chunks(&mut preview)[0].start_frame as f64 / 48_000.0;
+
+    assert!((first - begins).abs() < 0.1, "{first} and {begins}");
 }

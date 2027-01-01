@@ -371,15 +371,8 @@ fn video_kinds_holding_only_sound_are_cut_where_asked_and_play_from_zero() {
     ] {
         let name = format!("only-{codec}.{kind}");
         let original = sound(&name, &["-c:a", codec]);
-        // A transport stream's clock starts 1.4 s in, and is what the player shows.
-        let late = if kind.ends_with("ts") { 1.4 } else { 0.0 };
         let written = if kind == "avi" { "mka" } else { kind };
-        let (cut, did) = cut_to(
-            &original,
-            &format!("cut-{name}.{written}"),
-            0.8 + late,
-            2.0 + late,
-        );
+        let (cut, did) = cut_to(&original, &format!("cut-{name}.{written}"), 0.8, 2.0);
         assert_eq!(did, how, "{name}");
         let input = format::input(&cut).unwrap();
         // SAFETY: the context is live, and this reads one plain integer field.
@@ -517,13 +510,12 @@ fn every_sound_track_is_kept_and_stays_in_time_with_the_others() {
                 "default",
             ],
         );
-        let late = if name.ends_with("ts") { 1.4 } else { 0.0 };
         let output = if name.ends_with("avi") {
             "cut-tracks.avi.mka".to_owned()
         } else {
             format!("cut-{name}")
         };
-        let (cut, how) = cut_to(&original, &output, 0.8 + late, 2.0 + late);
+        let (cut, how) = cut_to(&original, &output, 0.8, 2.0);
         assert_eq!(how, SoundCut::Packets, "{name}");
 
         let (before, after) = (
@@ -556,11 +548,11 @@ fn every_sound_track_is_kept_and_stays_in_time_with_the_others() {
         let places: Vec<f64> = kept
             .iter()
             .zip(&whole)
-            .map(|(kept, whole)| place_of(kept, whole, 0.8 + late))
+            .map(|(kept, whole)| place_of(kept, whole, 0.8))
             .collect();
         for (track, place) in places.iter().enumerate() {
             assert!(
-                (place - 0.8 - late).abs() < 0.09,
+                (place - 0.8).abs() < 0.09,
                 "{name} track {track} is from {place} s"
             );
             assert!(
