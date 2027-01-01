@@ -567,6 +567,35 @@ fn the_jumps_start_at_5_s_are_saved_kept_to_the_choices_and_used_by_the_arrows()
 }
 
 #[test]
+fn closing_a_player_keeps_what_another_window_changed() {
+    let ctx = context();
+    let folder = temporary_folder("two-windows");
+    let mut player = Viewer::new(&ctx, false);
+    player.use_storage(&ctx, folder.clone());
+    let mut other = Viewer::new(&ctx, false);
+    other.use_storage(&ctx, folder.clone());
+
+    other.theme = ThemeSetting::Dark;
+    other.set_volume(40);
+    other.save_settings();
+    let place = WindowPlace {
+        left: 100,
+        top: 120,
+        right: 1380,
+        bottom: 840,
+        maximized: false,
+    };
+    player.toggle_mute();
+    player.closing(Some(place));
+
+    let saved = Settings::load(&folder);
+    assert_eq!(saved.theme, ThemeSetting::Dark);
+    assert_eq!(saved.viewer.volume, 40);
+    assert!(saved.viewer.muted, "the player's own change is saved");
+    assert_eq!(saved.viewer.window, Some(place));
+}
+
+#[test]
 fn the_player_keeps_its_own_window_place_apart_from_the_editors() {
     let ctx = context();
     let folder = temporary_folder("place");
@@ -579,7 +608,9 @@ fn the_player_keeps_its_own_window_place_apart_from_the_editors() {
     };
     let mut settings = Settings::load(&folder);
     settings.window = Some(editor_place);
-    settings.save(&folder).unwrap();
+    settings
+        .save_changes(&mut Settings::default(), &folder)
+        .unwrap();
 
     let mut viewer = Viewer::new(&ctx, false);
     viewer.use_storage(&ctx, folder.clone());

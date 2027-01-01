@@ -20,7 +20,7 @@ use bareclip_core::{
     picture::StillPicture,
     picture_effects::EffectKind,
     placement::Placement,
-    project::{self, ProjectFile, write_atomic},
+    project::{self, ProjectError, ProjectFile, write_atomic},
     sound::ClipSound,
     splice::{CutMode, FrameIndex},
     time::{Ticks, format_timecode},
@@ -53,11 +53,13 @@ use crate::{
         self, ActionButton, CheckBox, ColourSwatch, IconButton, Kind, MenuItem, NAME_BAR_PADDING,
         NameBar, SwitchRow,
     },
+    file_ops::local_parts,
     fonts, hotkeys, icons,
     layers::{LayerDisplay, LayerPictures, Moment},
+    network,
     preview::{PREPARE_AHEAD_SECONDS, Preview},
     stage::{self, StageClip, StageState, StageView},
-    storage::{self, ExportCuts, GpuChoice, Recovery, RecoveryRecord, Settings},
+    storage::{self, ExportCuts, GpuChoice, Recovery, RecoveryCopy, RecoveryRecord, Settings},
     text,
     theme::{self, Palette},
     timeline::{
@@ -80,8 +82,11 @@ const BACKGROUND_TICK: Duration = Duration::from_millis(50);
 /// How often recovery copies are written, and how long a change waits before Auto Save writes
 /// it to the project's file.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(5);
-const AUTO_SAVE_HELD: &str =
-    "Auto Save is paused because parts of this project couldn't be opened. Save it to resume.";
+const AUTO_SAVE_HELD: &str = "Auto Save is paused because the project's file holds work that isn't open here. Save to replace it and resume.";
+const FILE_CHANGED_SINCE: &str =
+    "The project's file has changed since this work was kept. Saving replaces it.";
+const RESTORED_IN_PART: &str =
+    "All of your unsaved work is kept until you save this project, and offered again next time.";
 const MIN_CLIP_SECONDS: f64 = 0.05;
 /// How long a deleted recording keeps being tried, while whatever was reading it lets go.
 const TRASH_RETRY_FOR: Duration = Duration::from_secs(3);
@@ -727,6 +732,8 @@ pub struct Editor {
     window_title: String,
     closing: bool,
     settings: Settings,
+    /// The settings as this window last read or saved them, so it saves only what it changed.
+    saved_settings: Settings,
     settings_open: bool,
     settings_tab: SettingsTab,
     /// The microphones Settings offers as the default, read when its Recording tab is first
@@ -753,11 +760,16 @@ pub struct Editor {
     auto_save_write: Option<AutoSaveWrite>,
     /// What Auto Save last failed to write, so it only tries again once something changes.
     auto_save_failed: Option<ProjectFile>,
-    /// Parts of the file couldn't be opened, so writing now would drop them from it. Auto Save
+    /// The file holds work that isn't open here, because parts of it couldn't be opened or it was
+    /// saved after the copy this was restored from. Writing now would drop that, so Auto Save
     /// waits until the user saves on purpose.
     auto_save_held: bool,
     /// Recovery copies from runs that never closed properly, waiting to be offered.
-    recovery_offers: Vec<PathBuf>,
+    recovery_offers: Vec<RecoveryCopy>,
+    /// What the first of those holds, read once when it is offered.
+    offered_work: Option<RecoveryRecord>,
+    /// The copy this project was restored from, while no copy of this run's holds as much.
+    restored_copy: Option<RecoveryCopy>,
     /// Recordings that runs didn't stop, waiting to be offered.
     cut_short: Vec<storage::CutShort>,
     /// The recording bar, while it is open.
@@ -896,13 +908,23 @@ struct AutoSaveWrite {
     worker: JoinHandle<std::io::Result<()>>,
 }
 
-/// A project that can't finish opening until the user deals with videos that have moved.
+/// A project that can't finish opening until the user deals with videos that have moved or are on
+/// another computer.
+#[derive(Default)]
 struct MissingVideos {
     project: ProjectFile,
     path: Option<PathBuf>,
     /// The recovery copy this came from. It stays on disk until the work is back in the
     /// editor, so backing out of this dialog can't lose it.
-    restored_from: Option<PathBuf>,
+    restored_from: Option<RecoveryCopy>,
+    /// The project's file already held work that this copy doesn't.
+    parts_missing: bool,
+    /// The other computers its videos are on, until the user says whether to connect to them.
+    servers: Vec<String>,
+    /// Videos on computers the user chose not to connect to.
+    left_out: Vec<usize>,
+    /// Whether any title's logo was on one of those.
+    logos_left_out: bool,
     missing: Vec<usize>,
 }
 
@@ -946,6 +968,41 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// The other computers a project's videos and logos are on, apart from the one its own file is
+/// on, which opening it has already contacted.
+fn other_servers(file: &ProjectFile, project: &Path) -> Vec<String> {
+    let videos = file.media.iter().map(|media| &media.path);
+    let logos = file
+        .titles
+        .iter()
+        .filter_map(|saved| saved.title.logo.as_ref());
+    let mut named = videos
+        .chain(logos)
+        .filter_map(|path| network::server(path))
+        .peekable();
+    if named.peek().is_none() {
+        return Vec::new();
+    }
+    // A project on a mapped drive only shows which computer that is once Windows is asked.
+    let real = std::fs::canonicalize(project).ok();
+    let own: Vec<String> = [Some(project), real.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(network::server)
+        .collect();
+    let mut others: Vec<String> = Vec::new();
+    for server in named {
+        if !own
+            .iter()
+            .chain(&others)
+            .any(|known| network::same_server(known, &server))
+        {
+            others.push(server);
+        }
+    }
+    others
 }
 
 fn media_info(media: &[MediaEntry], id: MediaId) -> Option<MediaInfo> {
@@ -1007,6 +1064,7 @@ impl Editor {
             window_title: String::new(),
             closing: false,
             settings: Settings::default(),
+            saved_settings: Settings::default(),
             settings_open: false,
             settings_tab: SettingsTab::General,
             settings_microphones: None,
@@ -1024,6 +1082,8 @@ impl Editor {
             auto_save_failed: None,
             auto_save_held: false,
             recovery_offers: Vec::new(),
+            offered_work: None,
+            restored_copy: None,
             cut_short: Vec::new(),
             record_bar: None,
             stage_rect: egui::Rect::NOTHING,
@@ -1099,6 +1159,7 @@ impl Editor {
     /// behind by a run that never closed properly.
     pub fn use_storage(&mut self, ctx: &egui::Context, folder: PathBuf) {
         self.settings = Settings::load(&folder);
+        self.saved_settings = self.settings.clone();
         ctx.set_theme(egui::ThemePreference::from(self.settings.theme));
         self.mode = self.settings.export_cuts.into();
         self.recovery_offers = storage::orphaned_recoveries(&folder);
@@ -1127,7 +1188,7 @@ impl Editor {
 
     fn save_settings(&mut self) {
         if let Some(folder) = &self.app_folder
-            && let Err(error) = self.settings.save_from_editor(folder)
+            && let Err(error) = self.settings.save_changes(&mut self.saved_settings, folder)
         {
             self.notice = Some(format!("Your settings could not be saved. {error}"));
         }
@@ -1181,9 +1242,7 @@ impl Editor {
             }
             LeaveFor::Open(path) => self.open_project(ctx, &path),
             LeaveFor::CloseWindow => {
-                if let Some(recovery) = &mut self.recovery {
-                    recovery.clear();
-                }
+                self.clear_recovery();
                 self.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -1268,9 +1327,21 @@ impl Editor {
         self.last_autosaved = None;
         self.unsaved_since = None;
         self.auto_save_failed = None;
+        self.clear_recovery();
         self.auto_save_held = false;
+    }
+
+    /// Removes the recovery copies of this project, because its work is safe or was thrown away
+    /// on purpose. One holding more than could be opened stays to be offered again, unless a save
+    /// has settled what to keep.
+    fn clear_recovery(&mut self) {
         if let Some(recovery) = &mut self.recovery {
             recovery.clear();
+        }
+        if let Some(copy) = self.restored_copy.take()
+            && !self.auto_save_held
+        {
+            copy.discard();
         }
     }
 
@@ -1322,9 +1393,7 @@ impl Editor {
                 self.auto_save_failed = None;
                 self.auto_save_held = false;
                 self.notice = None;
-                if let Some(recovery) = &mut self.recovery {
-                    recovery.clear();
-                }
+                self.clear_recovery();
                 true
             }
             Err(error) => {
@@ -1337,7 +1406,15 @@ impl Editor {
     /// Opens a project file. What is open now stays open if this one can't be read.
     fn open_project(&mut self, ctx: &egui::Context, path: &Path) {
         match ProjectFile::read(path) {
-            Ok(file) => self.begin_loading(ctx, file, Some(path.to_owned()), None),
+            Ok(file) => {
+                let waiting = MissingVideos {
+                    servers: other_servers(&file, path),
+                    project: file,
+                    path: Some(path.to_owned()),
+                    ..MissingVideos::default()
+                };
+                self.begin_loading(ctx, waiting);
+            }
             Err(error) => {
                 let name = path.file_name().map_or_else(
                     || "That project".to_owned(),
@@ -1348,34 +1425,51 @@ impl Editor {
         }
     }
 
-    /// Starts opening a project, stopping to ask about any video that has moved. A video
-    /// that is simply beside the project file is found without asking, so a folder holding
-    /// both can be moved as a whole.
-    fn begin_loading(
+    /// Starts opening a project, stopping to ask before contacting another computer.
+    fn begin_loading(&mut self, ctx: &egui::Context, waiting: MissingVideos) {
+        if waiting.servers.is_empty() {
+            self.find_videos(ctx, waiting, &[]);
+        } else {
+            self.missing_videos = Some(waiting);
+        }
+    }
+
+    /// Looks for a project's videos, stopping to ask about any that has moved, and never at a
+    /// path on a computer in `declined`. A video that is simply beside the project file is found
+    /// without asking, so a folder holding both can be moved as a whole.
+    fn find_videos(
         &mut self,
         ctx: &egui::Context,
-        mut file: ProjectFile,
-        path: Option<PathBuf>,
-        restored_from: Option<PathBuf>,
+        mut waiting: MissingVideos,
+        declined: &[String],
     ) {
-        let folder = path.as_deref().and_then(Path::parent).map(Path::to_owned);
-        let mut missing = Vec::new();
-        for (index, media) in file.media.iter_mut().enumerate() {
-            if media.path.exists() {
-                continue;
-            }
-            let beside = folder.as_deref().zip(media.path.file_name());
-            match beside.map(|(folder, name)| folder.join(name)) {
-                Some(found) if found.exists() => media.path = found,
-                _ => missing.push(index),
+        let is_declined = |path: &Path| {
+            network::server(path)
+                .is_some_and(|server| declined.iter().any(|no| network::same_server(no, &server)))
+        };
+        for saved in &mut waiting.project.titles {
+            if saved.title.logo.as_deref().is_some_and(is_declined) {
+                saved.title.logo = None;
+                waiting.logos_left_out = true;
             }
         }
-        let waiting = MissingVideos {
-            project: file,
-            path,
-            restored_from,
-            missing,
-        };
+        let folder = waiting.path.as_deref().and_then(Path::parent);
+        for (index, media) in waiting.project.media.iter_mut().enumerate() {
+            let left_out = is_declined(&media.path);
+            if !left_out && media.path.exists() {
+                continue;
+            }
+            // A name can hold a whole path of its own, which joining would go to instead.
+            let beside = folder
+                .zip(media.path.file_name())
+                .map(|(folder, name)| (folder, folder.join(name)))
+                .filter(|(folder, found)| found.parent() == Some(*folder));
+            match beside {
+                Some((_, found)) if found.exists() => media.path = found,
+                _ if left_out => waiting.left_out.push(index),
+                _ => waiting.missing.push(index),
+            }
+        }
         if waiting.missing.is_empty() {
             self.finish_loading(ctx, waiting);
         } else {
@@ -1389,14 +1483,29 @@ impl Editor {
             project: file,
             path,
             restored_from,
+            parts_missing,
+            left_out,
+            logos_left_out,
             missing,
+            ..
         } = waiting;
+        let file_changed_since =
+            restored_from
+                .as_ref()
+                .zip(path.as_deref())
+                .is_some_and(|(copy, path)| {
+                    // Auto Save and the copy take turns while a project is worked on, so a few
+                    // seconds apart is the same work.
+                    std::fs::metadata(path)
+                        .and_then(|metadata| metadata.modified())
+                        .is_ok_and(|changed| changed > copy.written + AUTOSAVE_INTERVAL)
+                });
         self.start_new_project();
         let mut new_ids = std::collections::HashMap::new();
         let mut durations = std::collections::HashMap::new();
-        let mut unreadable = !missing.is_empty();
+        let mut unreadable = !missing.is_empty() || !left_out.is_empty() || logos_left_out;
         for (index, media) in file.media.iter().enumerate() {
-            if missing.contains(&index) {
+            if missing.contains(&index) || left_out.contains(&index) {
                 continue;
             }
             match self.load(ctx, &media.path) {
@@ -1422,6 +1531,26 @@ impl Editor {
         for title in self.project.titles.keys() {
             new_ids.insert(title.0, *title);
             durations.insert(title.0, STILL_LENGTH);
+        }
+        // Rounding a length differently isn't a shorter file.
+        let slack = Ticks::from_seconds(MIN_CLIP_SECONDS).0;
+        let shorter = file.media.iter().find(|media| {
+            let mut clips = file.tracks.iter().chain(&file.audio_tracks).flatten();
+            durations.get(&media.id).is_some_and(|length| {
+                clips.any(|clip| clip.media == media.id && clip.source_end > length.0 + slack)
+            })
+        });
+        if let Some(media) = shorter {
+            unreadable = true;
+            let name = media.path.file_name().unwrap_or(media.path.as_os_str());
+            let problem = format!(
+                "{} is shorter than it was, so clips of it were cut or left out.",
+                name.to_string_lossy()
+            );
+            self.notice = Some(match self.notice.take() {
+                Some(other) => format!("{other} {problem}"),
+                None => problem,
+            });
         }
         let fitted = |rows: &[Vec<project::SavedClip>]| -> Vec<Vec<project::SavedClip>> {
             rows.iter()
@@ -1450,11 +1579,19 @@ impl Editor {
         self.project_path = path;
         self.media_panel_open = true;
         self.left_panel = LeftPanel::Media;
-        self.auto_save_held = unreadable;
-        if unreadable && self.settings.auto_save {
+        self.auto_save_held = unreadable || parts_missing || file_changed_since;
+        let warnings = [
+            (file_changed_since, FILE_CHANGED_SINCE),
+            (unreadable && restored_from.is_some(), RESTORED_IN_PART),
+            (
+                self.auto_save_held && self.settings.auto_save,
+                AUTO_SAVE_HELD,
+            ),
+        ];
+        for (_, warning) in warnings.into_iter().filter(|(applies, _)| *applies) {
             self.notice = Some(match self.notice.take() {
-                Some(problem) => format!("{problem} {AUTO_SAVE_HELD}"),
-                None => AUTO_SAVE_HELD.to_owned(),
+                Some(problem) => format!("{problem} {warning}"),
+                None => warning.to_owned(),
             });
         }
         // Work brought back from a crash, or missing parts of the file, is not what is on
@@ -1468,17 +1605,20 @@ impl Editor {
             .content_added(self.project.tracks.duration());
         self.seek(Ticks(0));
         if let Some(old_copy) = restored_from {
-            // This run's own copy takes over from the old one.
+            // Restoring another copy would replace this work, so the rest wait for the next run.
+            self.recovery_offers.clear();
             let record = RecoveryRecord {
                 saved_path: self.project_path.clone(),
                 project: self.current_file(),
+                parts_missing: self.auto_save_held,
             };
-            if let Some(recovery) = &mut self.recovery {
-                recovery.write(&record);
+            // This run's own copy takes over from the old one, unless it would hold less.
+            match &mut self.recovery {
+                Some(recovery) if !unreadable => recovery.write_in_place_of(&record, old_copy),
+                _ => self.restored_copy = Some(old_copy),
             }
             self.last_autosaved = Some(record.project);
             self.last_autosave_at = Instant::now();
-            storage::discard_recovery(&old_copy);
         }
     }
 
@@ -1500,12 +1640,19 @@ impl Editor {
             self.unsaved_since = None;
         }
         let saved_path = self.project_path.clone();
+        let parts_missing = self.auto_save_held;
         let since = self.last_autosave_at.elapsed();
         let Some(recovery) = &mut self.recovery else {
             return;
         };
         if let Some(problem) = recovery.take_problem() {
             self.notice = Some(problem);
+        }
+        if recovery.is_busy() {
+            ctx.request_repaint_after(BACKGROUND_TICK);
+        } else if recovery.is_failing() {
+            // The work isn't on disk, so it is tried again even if nothing changes.
+            self.last_autosaved = Some(ProjectFile::default());
         }
         if !unsaved {
             if self.last_autosaved.take().is_some() {
@@ -1523,6 +1670,7 @@ impl Editor {
         recovery.write(&RecoveryRecord {
             saved_path,
             project: file.clone(),
+            parts_missing,
         });
         self.last_autosaved = Some(file);
         self.last_autosave_at = Instant::now();
@@ -1585,6 +1733,9 @@ impl Editor {
             Ok(Ok(())) => {
                 self.baseline = write.file;
                 self.auto_save_failed = None;
+                if let Some(copy) = self.restored_copy.take() {
+                    copy.discard();
+                }
             }
             Ok(Err(error)) => {
                 self.notice = Some(format!("Auto Save could not write the project. {error}"));
@@ -1629,8 +1780,8 @@ impl Editor {
         if self.has_unsaved_changes() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leave_for = Some(LeaveFor::CloseWindow);
-        } else if let Some(recovery) = &mut self.recovery {
-            recovery.clear();
+        } else {
+            self.clear_recovery();
         }
     }
 
@@ -4024,6 +4175,15 @@ impl Editor {
         let Some(waiting) = &self.missing_videos else {
             return;
         };
+        if !waiting.servers.is_empty() {
+            self.network_videos_dialog(ctx, palette);
+            return;
+        }
+        let note = if waiting.restored_from.is_some() {
+            "Opening without them leaves out their clips. All of your unsaved work is kept until you save."
+        } else {
+            "Opening without them leaves out their clips. The file on disk only changes if you save."
+        };
         let names: Vec<(usize, String)> = waiting
             .missing
             .iter()
@@ -4066,13 +4226,12 @@ impl Editor {
                     });
                 }
                 ui.add_space(8.0);
-                ui.colored_label(
-                    palette.text_muted,
-                    "Opening without them leaves out their clips. The file on disk only changes if you save.",
-                );
+                ui.colored_label(palette.text_muted, note);
                 ui.add_space(18.0);
                 components::dialog_buttons(ui, |ui| {
-                    without = ui.add(dialog_button(palette, "Open without them")).clicked();
+                    without = ui
+                        .add(dialog_button(palette, "Open without them"))
+                        .clicked();
                     cancel = ui.add(dialog_button(palette, "Cancel")).clicked();
                 });
             });
@@ -4093,6 +4252,60 @@ impl Editor {
         }
     }
 
+    /// Asks before contacting other computers a project's videos are on, because Windows offers
+    /// the user's sign-in to any it contacts.
+    fn network_videos_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(waiting) = &self.missing_videos else {
+            return;
+        };
+        let mut connect = false;
+        let mut without = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("network_videos_dialog"))
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                components::dialog_title(
+                    ui,
+                    &icons::CIRCLE_ALERT,
+                    palette.danger,
+                    "Connect to another computer?",
+                );
+                ui.add_space(12.0);
+                ui.label("Some of this project's files are on:");
+                ui.add_space(4.0);
+                // A project can name any number, which mustn't push the buttons off the window.
+                egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                    for server in &waiting.servers {
+                        ui.add(egui::Label::new(RichText::new(server).strong()).truncate());
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    "Connecting can send your Windows sign-in details there. Only connect if you trust it.",
+                );
+                ui.add_space(8.0);
+                ui.colored_label(
+                    palette.text_muted,
+                    "Opening without them leaves out their clips and logos. The file on disk only changes if you save.",
+                );
+                ui.add_space(18.0);
+                components::dialog_buttons(ui, |ui| {
+                    connect = ui.add(dialog_button(palette, "Connect")).clicked();
+                    without = ui.add(dialog_button(palette, "Open without them")).clicked();
+                    cancel = ui.add(dialog_button(palette, "Cancel")).clicked();
+                });
+            });
+        if cancel {
+            self.missing_videos = None;
+        } else if (connect || without)
+            && let Some(mut waiting) = self.missing_videos.take()
+        {
+            let servers = std::mem::take(&mut waiting.servers);
+            self.find_videos(ctx, waiting, if without { &servers } else { &[] });
+        }
+    }
+
     /// Records where a missing video is now, and carries on opening once none are left.
     fn point_video_at(&mut self, ctx: &egui::Context, index: usize, path: PathBuf) {
         let Some(waiting) = &mut self.missing_videos else {
@@ -4109,16 +4322,35 @@ impl Editor {
 
     /// Offers back work from a run that never closed properly, one copy at a time.
     fn recovery_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {
-        // Another dialog goes first, and a copy that can't be read has nothing to offer.
+        // Another dialog goes first.
         if self.leave_for.is_some() || self.missing_videos.is_some() {
             return;
         }
-        let Some(path) = self.recovery_offers.first().cloned() else {
+        let Some(copy) = self.recovery_offers.first() else {
             return;
         };
-        let Some(record) = RecoveryRecord::read(&path) else {
-            storage::discard_recovery(&path);
-            self.recovery_offers.remove(0);
+        let written = local_parts(copy.written).to_typed();
+        if self.offered_work.is_none() {
+            match copy.read() {
+                Ok(record) => self.offered_work = Some(record),
+                Err(error) => {
+                    let copy = self.recovery_offers.remove(0);
+                    let worthless = match &error {
+                        ProjectError::Damaged(_) => true,
+                        ProjectError::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+                        ProjectError::TooNew(_) => false,
+                    };
+                    if worthless {
+                        copy.discard();
+                    } else {
+                        self.notice = Some(format!(
+                            "Unsaved work from last time can't be restored now, so it was kept. {error}"
+                        ));
+                    }
+                }
+            }
+        }
+        let Some(record) = &self.offered_work else {
             return;
         };
         let mut restore = false;
@@ -4135,7 +4367,7 @@ impl Editor {
                 );
                 ui.add_space(12.0);
                 ui.label(format!(
-                    "BareClip didn't close properly last time. Your changes to {} were kept.",
+                    "BareClip didn't close properly last time. Your changes to {} were kept, last on {written}.",
                     record.project.name
                 ));
                 ui.add_space(18.0);
@@ -4146,12 +4378,26 @@ impl Editor {
                     discard = ui.add(dialog_button(palette, "Discard")).clicked();
                 });
             });
+        if !(restore || discard) {
+            return;
+        }
+        let copy = self.recovery_offers.remove(0);
+        let Some(record) = self.offered_work.take() else {
+            return;
+        };
         if restore {
-            self.recovery_offers.remove(0);
-            self.begin_loading(ctx, record.project, record.saved_path, Some(path));
-        } else if discard {
-            self.recovery_offers.remove(0);
-            storage::discard_recovery(&path);
+            // It only holds videos that were open here before the crash, so this PC has already
+            // connected to any computer they are on, and there is nothing to ask.
+            let waiting = MissingVideos {
+                project: record.project,
+                path: record.saved_path,
+                restored_from: Some(copy),
+                parts_missing: record.parts_missing,
+                ..MissingVideos::default()
+            };
+            self.begin_loading(ctx, waiting);
+        } else {
+            copy.discard();
         }
     }
 
@@ -8169,9 +8415,8 @@ mod tests {
                 }],
                 ..ProjectFile::default()
             },
-            path: None,
-            restored_from: None,
             missing: vec![0],
+            ..MissingVideos::default()
         });
         settled(&mut named);
         camera.shoot(
@@ -8179,6 +8424,17 @@ mod tests {
             &mut named,
             moved(pos2(640.0, 300.0)),
             "47-missing-video",
+        );
+        named.missing_videos = Some(MissingVideos {
+            servers: vec!["studio-nas".to_owned(), "192.168.1.20".to_owned()],
+            ..MissingVideos::default()
+        });
+        settled(&mut named);
+        camera.shoot(
+            &ctx,
+            &mut named,
+            moved(pos2(640.0, 300.0)),
+            "47-network-videos",
         );
         named.missing_videos = None;
         settled(&mut named);
@@ -8951,7 +9207,11 @@ mod tests {
 
         let mut opened = Editor::new(&ctx, false);
         run_frame(&ctx, &mut opened, vec![]);
-        opened.begin_loading(&ctx, file, None, None);
+        let waiting = MissingVideos {
+            project: file,
+            ..MissingVideos::default()
+        };
+        opened.begin_loading(&ctx, waiting);
         settle(&ctx, &mut opened);
         run_frame(&ctx, &mut opened, vec![]);
         assert_eq!(opened.media[0].name, "Boss fight");
@@ -14080,6 +14340,267 @@ mod tests {
         assert_eq!(back.media[0].info.path, beside);
     }
 
+    /// Stands in for another computer: a pipe that knows whether anything has opened it. Only
+    /// this PC is ever contacted.
+    struct Listener {
+        pipe: std::os::windows::io::OwnedHandle,
+        path: PathBuf,
+    }
+
+    impl Listener {
+        fn start(name: &str) -> Self {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::{
+                Foundation::INVALID_HANDLE_VALUE,
+                Storage::FileSystem::PIPE_ACCESS_DUPLEX,
+                System::Pipes::{CreateNamedPipeW, PIPE_NOWAIT, PIPE_TYPE_BYTE},
+            };
+            let name = format!("bareclip-test-{name}-{}", std::process::id());
+            let wide: Vec<u16> = format!("\\\\.\\pipe\\{name}\0").encode_utf16().collect();
+            // SAFETY: the name ends in a null, and the handle is owned from here on.
+            let pipe = unsafe {
+                let handle = CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_NOWAIT,
+                    1,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+                assert_ne!(handle, INVALID_HANDLE_VALUE, "the pipe can be made");
+                OwnedHandle::from_raw_handle(handle)
+            };
+            Self {
+                pipe,
+                path: PathBuf::from(format!(r"\\localhost\pipe\{name}")),
+            }
+        }
+
+        fn was_contacted(&self) -> bool {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::{ERROR_PIPE_LISTENING, GetLastError},
+                System::Pipes::ConnectNamedPipe,
+            };
+            // SAFETY: the pipe is open for as long as this lives, and doesn't wait.
+            unsafe {
+                ConnectNamedPipe(self.pipe.as_raw_handle(), std::ptr::null_mut()) == 0
+                    && GetLastError() != ERROR_PIPE_LISTENING
+            }
+        }
+    }
+
+    /// Hangs up on the first to open it, so nothing is left waiting to read, and says it came.
+    fn hang_up_on_contact(listener: Listener) -> Arc<AtomicBool> {
+        let contacted = Arc::new(AtomicBool::new(false));
+        let seen = contacted.clone();
+        thread::spawn(move || {
+            while Arc::strong_count(&seen) > 1 {
+                if listener.was_contacted() {
+                    seen.store(true, Ordering::Relaxed);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        contacted
+    }
+
+    /// A saved project with a clip of a video on this PC and one of a video at `network`.
+    fn project_with_network_video(ctx: &egui::Context, name: &str, network: &Path) -> PathBuf {
+        let editor = with_videos(ctx, &[test_clip(), second_clip()]);
+        let mut file = editor.current_file();
+        file.media[1].path = network.to_owned();
+        let project = project_folder(name).join("a.bareclip");
+        std::fs::write(&project, file.to_text()).expect("it can be written");
+        project
+    }
+
+    #[test]
+    fn a_project_asks_before_contacting_another_computer() {
+        let ctx = context();
+        let listener = Listener::start("asks");
+        let project = project_with_network_video(&ctx, "network-asks", &listener.path);
+
+        // Dropped on the window, handed over by another launch, and opened from the menu.
+        let ways: [fn(&mut Editor, &egui::Context, &Path); 3] = [
+            |editor, ctx, path| editor.import(ctx, &[path.to_owned()]),
+            |editor, _, path| editor.edit_files(&[path.to_owned()]),
+            |editor, ctx, path| editor.carry_out(ctx, LeaveFor::Open(path.to_owned())),
+        ];
+        for open in ways {
+            let mut editor = Editor::new(&ctx, false);
+            open(&mut editor, &ctx, &project);
+            let_dialog_open(&ctx, &mut editor);
+
+            assert!(is_named(&ctx, &mut editor, "Connect"));
+            assert!(shows_text(&ctx, &mut editor, "localhost"), "it names it");
+            assert!(editor.media.is_empty(), "it waits for an answer");
+            click_named(&ctx, &mut editor, "Cancel");
+            assert!(editor.missing_videos.is_none());
+            assert!(!listener.was_contacted());
+        }
+    }
+
+    #[test]
+    fn videos_on_the_projects_own_computer_are_not_asked_about() {
+        let media = |id, path: &str| project::SavedMedia {
+            id,
+            path: PathBuf::from(path),
+            name: None,
+            recorded: false,
+        };
+        let file = ProjectFile {
+            media: vec![
+                media(1, r"\\localhost\videos\a.mp4"),
+                media(2, r"C:\videos\b.mp4"),
+                media(3, "//LOCALHOST/videos/c.mp4"),
+            ],
+            ..ProjectFile::default()
+        };
+
+        let beside = Path::new(r"\\Localhost\projects\a.bareclip");
+        assert!(other_servers(&file, beside).is_empty());
+        let elsewhere = Path::new(r"C:\projects\a.bareclip");
+        assert_eq!(other_servers(&file, elsewhere), ["localhost"], "named once");
+    }
+
+    #[test]
+    fn opening_without_network_videos_never_contacts_them_and_keeps_the_file_whole() {
+        let ctx = context();
+        let listener = Listener::start("without");
+        let project = project_with_network_video(&ctx, "network-without", &listener.path);
+        let mut editor = Editor::new(&ctx, false);
+        editor.settings.auto_save = true;
+        editor.open_project(&ctx, &project);
+        let_dialog_open(&ctx, &mut editor);
+
+        click_named(&ctx, &mut editor, "Open without them");
+        settle(&ctx, &mut editor);
+
+        assert!(
+            editor.missing_videos.is_none(),
+            "it isn't asked about again"
+        );
+        assert_eq!(played_names(&editor), [file_name(test_clip())]);
+        assert!(editor.has_unsaved_changes());
+        auto_save_now(&ctx, &mut editor);
+        assert_eq!(clips_in(&project), 2, "Auto Save waits");
+        assert!(!listener.was_contacted());
+    }
+
+    #[test]
+    fn choosing_to_connect_looks_for_the_network_videos() {
+        let ctx = context();
+        let listener = Listener::start("connect");
+        let project = project_with_network_video(&ctx, "network-connect", &listener.path);
+        let mut editor = Editor::new(&ctx, false);
+        editor.open_project(&ctx, &project);
+        let_dialog_open(&ctx, &mut editor);
+
+        click_named(&ctx, &mut editor, "Connect");
+
+        assert!(listener.was_contacted());
+        let_dialog_open(&ctx, &mut editor);
+        assert!(!is_named(&ctx, &mut editor, "Connect"), "asked once");
+    }
+
+    #[test]
+    fn a_network_video_that_is_also_beside_the_project_opens_without_connecting() {
+        let ctx = context();
+        let listener = Listener::start("beside");
+        let project = project_with_network_video(&ctx, "network-beside", &listener.path);
+        let beside = project.with_file_name(file_name(&listener.path));
+        std::fs::copy(second_clip(), &beside).expect("the video can be copied");
+        let mut editor = Editor::new(&ctx, false);
+        editor.open_project(&ctx, &project);
+        let_dialog_open(&ctx, &mut editor);
+
+        click_named(&ctx, &mut editor, "Open without them");
+        settle(&ctx, &mut editor);
+
+        assert_eq!(
+            played_names(&editor),
+            [file_name(test_clip()), file_name(&beside)]
+        );
+        assert!(!listener.was_contacted());
+    }
+
+    #[test]
+    fn a_name_that_hides_a_network_path_is_never_looked_for_beside_the_project() {
+        let ctx = context();
+        let listener = Listener::start("hidden");
+        // Only backslashes part a path that starts this way, so all the rest is its file's name.
+        let hidden = format!(
+            r"\\?\C:\none\{}",
+            listener.path.to_string_lossy().replace('\\', "/")
+        );
+        let project = project_with_network_video(&ctx, "network-hidden", Path::new(&hidden));
+        let mut editor = Editor::new(&ctx, false);
+
+        editor.open_project(&ctx, &project);
+
+        assert!(editor.missing_videos.is_some(), "it is just missing");
+        assert!(!listener.was_contacted());
+    }
+
+    #[test]
+    fn a_titles_logo_on_another_computer_is_asked_about_and_left_out() {
+        let ctx = context();
+        let listener = Listener::start("logo");
+        let logo = listener.path.clone();
+        let contacted = hang_up_on_contact(listener);
+        let mut made = Editor::new(&ctx, false);
+        run_frame(&ctx, &mut made, vec![]);
+        with_a_title(&ctx, &mut made, TitleStyle::IntroMirror);
+        let mut file = made.current_file();
+        file.titles[0].title.logo = Some(logo.clone());
+        let project = project_folder("network-logo").join("a.bareclip");
+        std::fs::write(&project, file.to_text()).expect("it can be written");
+
+        let mut editor = Editor::new(&ctx, false);
+        editor.settings.auto_save = true;
+        editor.open_project(&ctx, &project);
+        assert!(editor.missing_videos.is_some(), "it asks first");
+        let_dialog_open(&ctx, &mut editor);
+        assert!(!contacted.load(Ordering::Relaxed));
+        click_named(&ctx, &mut editor, "Open without them");
+        editor.seek(Ticks::from_seconds(1.0));
+        let_dialog_open(&ctx, &mut editor);
+
+        assert!(!contacted.load(Ordering::Relaxed));
+        assert_eq!(clip_count(&editor), 1, "the title itself is there");
+        assert!(editor.has_unsaved_changes());
+        auto_save_now(&ctx, &mut editor);
+        let on_disk = ProjectFile::read(&project).expect("it can be read");
+        assert_eq!(on_disk.titles[0].title.logo.as_ref(), Some(&logo));
+    }
+
+    #[test]
+    fn work_restored_after_a_crash_never_asks_about_the_network() {
+        let ctx = context();
+        let folder = project_folder("network-restore");
+        let listener = Listener::start("restore");
+        let project = project_with_network_video(&ctx, "network-restored", &listener.path);
+        let record = RecoveryRecord {
+            saved_path: None,
+            project: ProjectFile::read(&project).expect("it can be read"),
+            parts_missing: false,
+        };
+        let mut recovery = Recovery::start(&folder).expect("it can start");
+        recovery.write(&record);
+        recovery.abandon();
+
+        let mut editor = with_storage(&ctx, &folder);
+        restore(&ctx, &mut editor);
+        let_dialog_open(&ctx, &mut editor);
+
+        assert!(!is_named(&ctx, &mut editor, "Connect"));
+        assert!(listener.was_contacted(), "it goes straight to the video");
+    }
+
     fn with_storage(ctx: &egui::Context, folder: &Path) -> Editor {
         let mut editor = Editor::new(ctx, false);
         editor.use_storage(ctx, folder.to_owned());
@@ -14330,6 +14851,446 @@ mod tests {
         assert_eq!(storage::orphaned_recoveries(&folder).len(), 1);
     }
 
+    /// Unsaved work with one clip, whose video is a file of its own in the folder, left behind by
+    /// a crash.
+    fn crashed_with_movable_video(ctx: &egui::Context, name: &str) -> (PathBuf, PathBuf) {
+        let folder = project_folder(name);
+        let video = folder.join("clip.mp4");
+        std::fs::copy(test_clip(), &video).expect("the video can be copied");
+        let mut first = with_storage(ctx, &folder);
+        first.import(ctx, std::slice::from_ref(&video));
+        settle(ctx, &mut first);
+        let id = first.media[0].id;
+        first.add_to_timeline(id);
+        autosave_now(ctx, &mut first);
+        crash(first);
+        (folder, video)
+    }
+
+    fn restore(ctx: &egui::Context, editor: &mut Editor) {
+        let_dialog_open(ctx, editor);
+        click_named(ctx, editor, "Restore");
+    }
+
+    /// How many clips each copy in the recovery folder holds, whoever it belongs to.
+    fn clips_in_copies(folder: &Path) -> Vec<usize> {
+        let mut clips: Vec<usize> = std::fs::read_dir(folder.join("recovery"))
+            .expect("it can be listed")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file() && path.extension().is_some_and(|e| e == "recovery"))
+            .map(|path| {
+                let record = RecoveryRecord::read(&path).expect("it can be read");
+                record.project.tracks.iter().map(Vec::len).sum()
+            })
+            .collect();
+        clips.sort_unstable();
+        clips
+    }
+
+    #[test]
+    fn restoring_without_a_missing_video_keeps_the_whole_copy_to_offer_again() {
+        let ctx = context();
+        let (folder, video) = crashed_with_movable_video(&ctx, "crash-without");
+        let away = folder.join("away.mp4");
+        once_free(|| std::fs::rename(&video, &away));
+
+        let mut second = with_storage(&ctx, &folder);
+        restore(&ctx, &mut second);
+        let_dialog_open(&ctx, &mut second);
+        click_named(&ctx, &mut second, "Open without them");
+        assert_eq!(clip_count(&second), 0);
+        autosave_now(&ctx, &mut second);
+        crash(second);
+        assert_eq!(clips_in_copies(&folder), [1]);
+
+        once_free(|| std::fs::rename(&away, &video));
+        let mut third = with_storage(&ctx, &folder);
+        restore(&ctx, &mut third);
+        settle(&ctx, &mut third);
+        assert_eq!(clip_count(&third), 1, "all of it is back");
+    }
+
+    #[test]
+    fn restoring_while_a_video_wont_open_keeps_the_whole_copy() {
+        let ctx = context();
+        let (folder, video) = crashed_with_movable_video(&ctx, "crash-wont-open");
+        once_free(|| std::fs::write(&video, "half copied"));
+
+        let mut second = with_storage(&ctx, &folder);
+        restore(&ctx, &mut second);
+        assert!(second.missing_videos.is_none(), "the file is there");
+        assert_eq!(clip_count(&second), 0);
+        let notice = second.notice.clone().expect("it says so");
+        assert!(notice.contains("kept until you save"), "{notice}");
+        autosave_now(&ctx, &mut second);
+        crash(second);
+
+        assert_eq!(clips_in_copies(&folder), [1]);
+    }
+
+    #[test]
+    fn work_restored_without_a_video_stops_being_offered_once_it_is_saved() {
+        let ctx = context();
+        let (folder, video) = crashed_with_movable_video(&ctx, "crash-without-saved");
+        once_free(|| std::fs::write(&video, "half copied"));
+        let mut second = with_storage(&ctx, &folder);
+        restore(&ctx, &mut second);
+        second.import(&ctx, &[second_clip().to_path_buf()]);
+        settle(&ctx, &mut second);
+        autosave_now(&ctx, &mut second);
+        assert_eq!(
+            clips_in_copies(&folder),
+            [0, 1],
+            "both have work of their own"
+        );
+
+        assert!(second.save_to(&folder.join("a.bareclip")));
+
+        assert!(clips_in_copies(&folder).is_empty());
+    }
+
+    #[test]
+    fn closing_without_saving_part_of_the_work_keeps_the_whole_copy_until_it_is_discarded() {
+        let ctx = context();
+        let (folder, video) = crashed_with_movable_video(&ctx, "crash-without-closed");
+        once_free(|| std::fs::write(&video, "half copied"));
+        let mut second = with_storage(&ctx, &folder);
+        restore(&ctx, &mut second);
+
+        second.carry_out(&ctx, LeaveFor::CloseWindow);
+        drop(second);
+        assert_eq!(clips_in_copies(&folder), [1]);
+
+        let mut third = with_storage(&ctx, &folder);
+        let_dialog_open(&ctx, &mut third);
+        click_named(&ctx, &mut third, "Discard");
+        assert!(clips_in_copies(&folder).is_empty());
+    }
+
+    #[test]
+    fn a_restored_copy_stays_until_the_new_one_is_really_written() {
+        let ctx = context();
+        let (folder, _) = crashed_with_movable_video(&ctx, "crash-full-disk");
+        let mut second = with_storage(&ctx, &folder);
+        // A folder where this run's copy has to go makes the write fail, as a full disk would.
+        let recovery = folder.join("recovery");
+        let own_copy = std::fs::read_dir(&recovery)
+            .expect("it can be listed")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "lock"))
+            .map(|path| path.with_extension("recovery"))
+            .find(|path| !path.exists())
+            .expect("this run has written nothing yet");
+        std::fs::create_dir(&own_copy).expect("the folder can be created");
+
+        restore(&ctx, &mut second);
+        settle(&ctx, &mut second);
+        second.recovery.as_mut().expect("it is on").wait();
+        assert_eq!(clips_in_copies(&folder), [1], "the old one is still there");
+        run_frame(&ctx, &mut second, vec![]);
+        assert!(second.notice.take().is_some(), "it says so");
+
+        std::fs::remove_dir(&own_copy).expect("the folder can be removed");
+        autosave_now(&ctx, &mut second);
+        assert!(own_copy.is_file(), "it is tried again with nothing changed");
+        assert_eq!(clips_in_copies(&folder), [1], "and takes over");
+    }
+
+    #[test]
+    fn a_restored_copy_stays_when_this_run_cannot_keep_one() {
+        let ctx = context();
+        let (folder, _) = crashed_with_movable_video(&ctx, "crash-no-recovery");
+        let mut second = with_storage(&ctx, &folder);
+        second.recovery = None;
+        restore(&ctx, &mut second);
+        settle(&ctx, &mut second);
+        assert_eq!(clip_count(&second), 1);
+        assert_eq!(clips_in_copies(&folder), [1]);
+
+        assert!(second.save_to(&folder.join("a.bareclip")));
+        assert!(clips_in_copies(&folder).is_empty(), "the file has it now");
+    }
+
+    #[test]
+    fn work_that_another_window_is_dealing_with_is_not_offered() {
+        let ctx = context();
+        let (folder, video) = crashed_with_movable_video(&ctx, "crash-two-windows");
+        once_free(|| std::fs::write(&video, "half copied"));
+
+        let mut one = with_storage(&ctx, &folder);
+        assert_eq!(one.recovery_offers.len(), 1);
+        let two = with_storage(&ctx, &folder);
+        assert!(two.recovery_offers.is_empty(), "the first is asking");
+        restore(&ctx, &mut one);
+        let two = with_storage(&ctx, &folder);
+        assert!(two.recovery_offers.is_empty(), "the first has it open");
+        drop(one);
+
+        let two = with_storage(&ctx, &folder);
+        assert_eq!(two.recovery_offers.len(), 1);
+    }
+
+    #[test]
+    fn restoring_one_copy_never_throws_away_another() {
+        let ctx = context();
+        let folder = project_folder("crash-both");
+        for clips in [1, 2] {
+            let mut lost = with_storage(&ctx, &folder);
+            lost.recovery_offers.clear();
+            lost.import(&ctx, &[test_clip().to_path_buf()]);
+            settle(&ctx, &mut lost);
+            let id = lost.media[0].id;
+            for _ in 0..clips {
+                lost.add_to_timeline(id);
+            }
+            autosave_now(&ctx, &mut lost);
+            crash(lost);
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        let mut next = with_storage(&ctx, &folder);
+        assert_eq!(next.recovery_offers.len(), 2);
+        restore(&ctx, &mut next);
+        settle(&ctx, &mut next);
+        let_dialog_open(&ctx, &mut next);
+        assert_eq!(clip_count(&next), 2, "the newest comes first");
+        assert!(
+            !is_named(&ctx, &mut next, "Restore"),
+            "a second would replace the first"
+        );
+        next.recovery.as_mut().expect("it is on").wait();
+        assert_eq!(clips_in_copies(&folder), [1, 2]);
+
+        assert!(next.save_to(&folder.join("a.bareclip")));
+        drop(next);
+        let later = with_storage(&ctx, &folder);
+        assert_eq!(later.recovery_offers.len(), 1, "the other is offered next");
+    }
+
+    #[test]
+    fn auto_save_stays_paused_when_a_project_missing_a_video_comes_back_from_a_crash() {
+        let ctx = context();
+        let (project, video) = project_with_movable_video(&ctx, "crash-held");
+        once_free(|| std::fs::remove_file(&video));
+        let folder = project_folder("crash-held-storage");
+        let mut first = with_storage(&ctx, &folder);
+        first.open_project(&ctx, &project);
+        let_dialog_open(&ctx, &mut first);
+        click_named(&ctx, &mut first, "Open without them");
+        first.import(&ctx, &[second_clip().to_path_buf()]);
+        settle(&ctx, &mut first);
+        autosave_now(&ctx, &mut first);
+        crash(first);
+
+        let mut second = with_storage(&ctx, &folder);
+        second.settings.auto_save = true;
+        restore(&ctx, &mut second);
+        settle(&ctx, &mut second);
+        assert_eq!(second.project_path.as_ref(), Some(&project));
+        auto_save_now(&ctx, &mut second);
+
+        assert_eq!(clips_in(&project), 1, "the file still has the clip");
+    }
+
+    /// Writes a project as it would be if its video had been longer: its clip ends past the video,
+    /// and another is wholly past it.
+    fn from_a_longer_video(mut file: ProjectFile) -> ProjectFile {
+        let row = file.tracks.iter_mut().find(|row| !row.is_empty());
+        let row = row.expect("it has a clip");
+        let mut past = row[0];
+        let length = past.source_end - past.source_start;
+        past.start += 2 * length;
+        past.source_start += 2 * length;
+        past.source_end += 3 * length;
+        row[0].source_end += length;
+        row.push(past);
+        file
+    }
+
+    #[test]
+    fn restoring_over_a_shorter_video_keeps_the_whole_copy() {
+        let ctx = context();
+        let (folder, _) = crashed_with_movable_video(&ctx, "crash-shorter");
+        let copy = std::fs::read_dir(folder.join("recovery"))
+            .expect("it can be listed")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|e| e == "recovery"))
+            .expect("the crash left one");
+        let mut record = RecoveryRecord::read(&copy).expect("it can be read");
+        record.project = from_a_longer_video(record.project);
+        let text = serde_json::to_string(&record).expect("it can be written down");
+        std::fs::write(&copy, &text).expect("it can be written");
+
+        let mut second = with_storage(&ctx, &folder);
+        restore(&ctx, &mut second);
+        settle(&ctx, &mut second);
+        assert_eq!(clip_count(&second), 1);
+        let notice = second.notice.clone().expect("it says so");
+        assert!(notice.contains("clip.mp4 is shorter"), "{notice}");
+        assert!(notice.contains("kept until you save"), "{notice}");
+        second.recovery.as_mut().expect("it is on").wait();
+        crash(second);
+
+        assert_eq!(std::fs::read_to_string(&copy).expect("it is there"), text);
+    }
+
+    #[test]
+    fn auto_save_never_cuts_a_project_down_to_a_shorter_video() {
+        let ctx = context();
+        let (project, _) = project_with_movable_video(&ctx, "auto-save-shorter");
+        let file = from_a_longer_video(ProjectFile::read(&project).expect("it can be read"));
+        std::fs::write(&project, file.to_text()).expect("it can be written");
+        let mut editor = Editor::new(&ctx, false);
+        editor.settings.auto_save = true;
+        editor.open_project(&ctx, &project);
+        settle(&ctx, &mut editor);
+        editor.import(&ctx, &[second_clip().to_path_buf()]);
+        settle(&ctx, &mut editor);
+
+        auto_save_now(&ctx, &mut editor);
+
+        assert_eq!(ProjectFile::read(&project).expect("it can be read"), file);
+        assert!(editor.save_to(&project));
+        assert!(!editor.auto_save_held);
+        drop(editor);
+        let mut editor = Editor::new(&ctx, false);
+        editor.open_project(&ctx, &project);
+        assert!(!editor.has_unsaved_changes(), "the saved one fits");
+    }
+
+    /// A saved project with a clip more in its recovery copy, left by a crash, and when its own
+    /// file last changed compared with that copy.
+    fn crashed_with_saved_project(
+        ctx: &egui::Context,
+        name: &str,
+        newer: bool,
+    ) -> (PathBuf, PathBuf) {
+        let folder = project_folder(name);
+        let project = folder.join("a.bareclip");
+        let mut first = with_storage(ctx, &folder);
+        first.import(ctx, &[test_clip().to_path_buf()]);
+        settle(ctx, &mut first);
+        let id = first.media[0].id;
+        first.add_to_timeline(id);
+        assert!(first.save_to(&project));
+        first.add_to_timeline(id);
+        autosave_now(ctx, &mut first);
+        crash(first);
+        let hour = Duration::from_secs(3600);
+        let now = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&project)
+            .and_then(|file| file.set_modified(if newer { now + hour } else { now - hour }))
+            .expect("its date can be set");
+        (folder, project)
+    }
+
+    #[test]
+    fn restored_work_never_auto_saves_over_a_project_saved_after_it() {
+        let ctx = context();
+        let (folder, project) = crashed_with_saved_project(&ctx, "crash-older-copy", true);
+        let mut second = with_storage(&ctx, &folder);
+        second.settings.auto_save = true;
+        restore(&ctx, &mut second);
+        settle(&ctx, &mut second);
+        assert_eq!(clip_count(&second), 2);
+        let notice = second.notice.clone().expect("it says so");
+        assert!(notice.contains("changed since"), "{notice}");
+        auto_save_now(&ctx, &mut second);
+        assert_eq!(clips_in(&project), 1);
+        crash(second);
+
+        // The next copy is newer than the file, and still isn't what the file holds.
+        std::fs::File::options()
+            .write(true)
+            .open(&project)
+            .and_then(|file| file.set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .expect("its date can be set");
+        let mut third = with_storage(&ctx, &folder);
+        third.settings.auto_save = true;
+        restore(&ctx, &mut third);
+        settle(&ctx, &mut third);
+        auto_save_now(&ctx, &mut third);
+        assert_eq!(clips_in(&project), 1);
+
+        assert!(third.save_to(&project), "saving on purpose still works");
+        assert_eq!(clips_in(&project), 2);
+    }
+
+    #[test]
+    fn restored_work_newer_than_its_project_still_auto_saves() {
+        let ctx = context();
+        let (folder, project) = crashed_with_saved_project(&ctx, "crash-newer-copy", false);
+        let mut second = with_storage(&ctx, &folder);
+        second.settings.auto_save = true;
+        restore(&ctx, &mut second);
+        settle(&ctx, &mut second);
+
+        auto_save_now(&ctx, &mut second);
+
+        assert_eq!(clips_in(&project), 2);
+    }
+
+    #[test]
+    fn the_restore_question_says_when_the_work_is_from() {
+        let ctx = context();
+        let (folder, _) = crashed_with_movable_video(&ctx, "crash-dated");
+        let written = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(400 * 24 * 3600);
+        for entry in std::fs::read_dir(folder.join("recovery")).expect("listed") {
+            std::fs::File::options()
+                .write(true)
+                .open(entry.expect("listed").path())
+                .and_then(|file| file.set_modified(written))
+                .expect("its date can be set");
+        }
+        let mut second = with_storage(&ctx, &folder);
+        let_dialog_open(&ctx, &mut second);
+
+        let question = format!(
+            "BareClip didn't close properly last time. Your changes to untitled were kept, last on {}.",
+            local_parts(written).to_typed()
+        );
+        assert!(shows_text(&ctx, &mut second, &question));
+    }
+
+    #[test]
+    fn a_disk_that_stays_full_is_only_mentioned_once() {
+        let ctx = context();
+        let folder = project_folder("autosave-full-disk");
+        let mut editor = with_storage(&ctx, &folder);
+        let own_copy = std::fs::read_dir(folder.join("recovery"))
+            .expect("it can be listed")
+            .flatten()
+            .map(|entry| entry.path().with_extension("recovery"))
+            .next()
+            .expect("this run has a lock");
+        std::fs::create_dir(&own_copy).expect("the folder can be created");
+        editor.import(&ctx, &[test_clip().to_path_buf()]);
+        settle(&ctx, &mut editor);
+
+        autosave_now(&ctx, &mut editor);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.notice.take().is_some());
+        autosave_now(&ctx, &mut editor);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.notice.is_none(), "it has been said");
+
+        std::fs::remove_dir(&own_copy).expect("the folder can be removed");
+        autosave_now(&ctx, &mut editor);
+        assert!(own_copy.is_file(), "it kept trying");
+        std::fs::remove_file(&own_copy).expect("it can be removed");
+        std::fs::create_dir(&own_copy).expect("the folder can be created");
+        let id = editor.media[0].id;
+        editor.add_to_timeline(id);
+        autosave_now(&ctx, &mut editor);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.notice.is_some(), "a new failure is news");
+    }
+
     #[test]
     fn autosave_waits_for_its_interval_and_skips_what_it_already_has() {
         let ctx = context();
@@ -14396,6 +15357,80 @@ mod tests {
     }
 
     #[test]
+    fn a_recovery_copy_that_cannot_be_read_just_now_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let ctx = context();
+        let (folder, _) = crashed_with_movable_video(&ctx, "copy-in-use");
+        let copy = std::fs::read_dir(folder.join("recovery"))
+            .expect("it can be listed")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|e| e == "recovery"))
+            .expect("the crash left one");
+        // Deleting is still allowed, so only the app's own choice keeps it.
+        const FILE_SHARE_DELETE: u32 = 4;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(&copy)
+            .expect("it can be held");
+
+        let mut editor = with_storage(&ctx, &folder);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(
+            editor.recovery_offers.is_empty(),
+            "it doesn't get in the way"
+        );
+        assert!(editor.notice.is_some(), "it says so");
+        drop(held);
+        drop(editor);
+        assert_eq!(clips_in_copies(&folder), [1]);
+
+        let mut next = with_storage(&ctx, &folder);
+        restore(&ctx, &mut next);
+        settle(&ctx, &mut next);
+        assert_eq!(clip_count(&next), 1);
+    }
+
+    #[test]
+    fn a_recovery_copy_from_a_newer_version_is_kept() {
+        let ctx = context();
+        let folder = project_folder("copy-newer");
+        let recovery = folder.join("recovery");
+        std::fs::create_dir_all(&recovery).expect("the folder can be created");
+        let copy = recovery.join("1-1.recovery");
+        let text = r#"{"saved_path":null,"project":{"version":4000000,"name":"x","shapes":[]}}"#;
+        std::fs::write(&copy, text).expect("it can be written");
+
+        let mut editor = with_storage(&ctx, &folder);
+        run_frame(&ctx, &mut editor, vec![]);
+
+        assert!(editor.recovery_offers.is_empty());
+        let notice = editor.notice.clone().expect("it says so");
+        assert!(notice.contains("newer version"), "{notice}");
+        assert_eq!(std::fs::read_to_string(&copy).expect("it is there"), text);
+    }
+
+    #[test]
+    fn an_offered_copy_is_read_once_and_not_every_frame() {
+        let ctx = context();
+        let (folder, _) = crashed_with_movable_video(&ctx, "copy-read-once");
+        let mut second = with_storage(&ctx, &folder);
+        let_dialog_open(&ctx, &mut second);
+        for entry in std::fs::read_dir(folder.join("recovery")).expect("listed") {
+            let path = entry.expect("listed").path();
+            if path.extension().is_some_and(|e| e == "recovery") {
+                std::fs::write(path, "").expect("it can be written");
+            }
+        }
+
+        click_named(&ctx, &mut second, "Restore");
+        settle(&ctx, &mut second);
+
+        assert_eq!(clip_count(&second), 1);
+    }
+
+    #[test]
     fn shortcuts_wait_while_a_recovery_is_being_offered() {
         let ctx = context();
         let folder = project_folder("offer-blocks");
@@ -14445,6 +15480,77 @@ mod tests {
             egui::ThemePreference::Light
         );
         ctx.set_theme(egui::ThemePreference::Dark);
+    }
+
+    #[test]
+    fn a_window_saves_only_the_settings_changed_in_it() {
+        let ctx = context();
+        let folder = project_folder("settings-two-windows");
+        let mut first = with_storage(&ctx, &folder);
+        let mut second = with_storage(&ctx, &folder);
+        let place = storage::WindowPlace {
+            left: 10,
+            top: 20,
+            right: 1290,
+            bottom: 740,
+            maximized: false,
+        };
+
+        first.settings.recordings_folder = Some(PathBuf::from(r"D:\Recordings"));
+        first.settings.stop_key = storage::Shortcut {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: 0x78,
+        };
+        first.save_settings();
+        second.toggle_auto_save();
+        second.remember_window(place);
+        first.settings.countdown = false;
+        first.save_settings();
+
+        let saved = Settings::load(&folder);
+        assert_eq!(
+            saved.recordings_folder, first.settings.recordings_folder,
+            "the window closed last leaves the other's folder alone"
+        );
+        assert_eq!(saved.stop_key, first.settings.stop_key);
+        assert!(!saved.countdown);
+        assert!(saved.auto_save, "and the other way round");
+        assert_eq!(saved.window, Some(place));
+    }
+
+    #[test]
+    fn settings_from_a_later_version_are_kept_when_saving() {
+        let ctx = context();
+        let folder = project_folder("settings-later-version");
+        let file = folder.join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{"later": [1, 2], "viewer": {"volume": 40, "later": "yes"},
+                "window": {"left": 0, "top": 0, "right": 900, "bottom": 700,
+                "maximized": false, "later": 3}}"#,
+        )
+        .expect("it can be written");
+        let mut editor = with_storage(&ctx, &folder);
+
+        editor.toggle_auto_save();
+        editor.remember_window(storage::WindowPlace {
+            left: 10,
+            top: 20,
+            right: 1290,
+            bottom: 740,
+            maximized: false,
+        });
+
+        let text = std::fs::read_to_string(&file).expect("it can be read");
+        let saved: serde_json::Value = serde_json::from_str(&text).expect("it is whole");
+        assert_eq!(saved["later"], serde_json::json!([1, 2]));
+        assert_eq!(saved["viewer"]["later"], "yes");
+        assert_eq!(saved["window"]["later"], 3);
+        assert_eq!(saved["window"]["right"], 1290);
+        assert_eq!(saved["viewer"]["volume"], 40);
+        assert_eq!(saved["auto_save"], true);
     }
 
     #[test]

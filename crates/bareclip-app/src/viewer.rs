@@ -175,6 +175,8 @@ pub struct Viewer {
     lockup: Option<(bool, TextureHandle)>,
     settings: ViewerSettings,
     theme: ThemeSetting,
+    /// The settings as this window last read or saved them, so it saves only what it changed.
+    saved_settings: Settings,
     app_folder: Option<PathBuf>,
     /// Which of `SPEEDS` is playing.
     speed: usize,
@@ -247,6 +249,7 @@ impl Viewer {
             lockup: None,
             settings: ViewerSettings::default(),
             theme: ThemeSetting::System,
+            saved_settings: Settings::default(),
             app_folder: None,
             speed: NORMAL_SPEED,
             looping: false,
@@ -292,8 +295,9 @@ impl Viewer {
     /// Reads the player's settings, and the theme it shares with the editor.
     pub fn use_storage(&mut self, ctx: &egui::Context, folder: PathBuf) {
         let settings = Settings::load(&folder);
-        self.settings = settings.viewer;
+        self.settings = settings.viewer.clone();
         self.theme = settings.theme;
+        self.saved_settings = settings;
         ctx.set_theme(egui::ThemePreference::from(self.theme));
         self.app_folder = Some(folder);
     }
@@ -316,8 +320,13 @@ impl Viewer {
     }
 
     fn save_settings(&mut self) {
+        let settings = Settings {
+            viewer: self.settings.clone(),
+            theme: self.theme,
+            ..self.saved_settings.clone()
+        };
         if let Some(folder) = &self.app_folder
-            && let Err(error) = Settings::save_from_viewer(folder, &self.settings, self.theme)
+            && let Err(error) = settings.save_changes(&mut self.saved_settings, folder)
         {
             self.notice = Some(format!("Your settings could not be saved. {error}"));
         }

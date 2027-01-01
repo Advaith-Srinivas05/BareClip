@@ -9,6 +9,7 @@ mod handoff;
 mod hotkeys;
 mod icons;
 mod layers;
+mod network;
 mod player;
 mod preview;
 #[cfg(test)]

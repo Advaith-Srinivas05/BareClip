@@ -11,12 +11,13 @@ use std::{
 pub use crate::hotkeys::Shortcut;
 pub use crate::window_place::WindowPlace;
 use bareclip_core::{
-    project::{ProjectFile, TEMPORARY_EXTENSION, write_atomic},
+    project::{CURRENT_VERSION, ProjectError, ProjectFile, TEMPORARY_EXTENSION, write_atomic},
     splice::CutMode,
 };
 use bareclip_render::GpuId;
 use eframe::egui::ThemePreference;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 const SETTINGS_FILE: &str = "settings.json";
 const RECOVERY_FOLDER: &str = "recovery";
@@ -418,30 +419,74 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    pub fn save(&self, folder: &Path) -> io::Result<()> {
+    /// Saves what this window changed since `saved`, its settings when it last read or saved them.
+    /// Everything else stays as the file has it, because another window may have changed it, and
+    /// so do keys only a later version knows.
+    pub fn save_changes(&self, saved: &mut Settings, folder: &Path) -> io::Result<()> {
         fs::create_dir_all(folder)?;
-        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        write_atomic(&folder.join(SETTINGS_FILE), text.as_bytes())
+        let path = folder.join(SETTINGS_FILE);
+        // Held until the new file is in place, so windows saving at the same moment take turns
+        // rather than each writing over the other's change.
+        let lock = open_lock(&lock_path(&path))?;
+        lock.lock()?;
+        let mut file = match fs::read(&path) {
+            Ok(text) => serde_json::from_slice(&text).unwrap_or_default(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+            Err(error) => return Err(error),
+        };
+        // A missing or damaged file has nothing to keep, so it gets every setting.
+        let settings = match Settings::deserialize(&file) {
+            Ok(current) => self.changes_over(saved, current)?,
+            Err(_) => serde_json::to_value(self)?,
+        };
+        put_over(&mut file, settings);
+        write_atomic(&path, serde_json::to_string_pretty(&file)?.as_bytes())?;
+        *saved = self.clone();
+        Ok(())
     }
 
-    /// Saves the editor's choices, keeping the player's as the file has them, because a player
-    /// open at the same time may have changed them since this copy was read.
-    pub fn save_from_editor(&mut self, folder: &Path) -> io::Result<()> {
-        self.viewer = Settings::load(folder).viewer;
-        self.save(folder)
+    /// `current` with what differs between `saved` and these settings changed to match these.
+    fn changes_over(&self, saved: &Settings, mut current: Settings) -> io::Result<Value> {
+        // A camera's size means nothing to another camera, so the two go together.
+        if (&self.camera, self.camera_mode) != (&saved.camera, saved.camera_mode) {
+            current.camera.clone_from(&self.camera);
+            current.camera_mode = self.camera_mode;
+        }
+        let mut current = serde_json::to_value(current)?;
+        let mut saved = serde_json::to_value(saved)?;
+        let mut mine = serde_json::to_value(self)?;
+        // The player's choices are each a setting of their own. Any other group is one choice.
+        take_changes(
+            &mut current["viewer"],
+            &saved["viewer"].take(),
+            mine["viewer"].take(),
+        );
+        take_changes(&mut current, &saved, mine);
+        Ok(current)
     }
+}
 
-    /// Saves the player's choices and the theme, which the two share, into the file as it is,
-    /// leaving the editor's alone.
-    pub fn save_from_viewer(
-        folder: &Path,
-        viewer: &ViewerSettings,
-        theme: ThemeSetting,
-    ) -> io::Result<()> {
-        let mut settings = Settings::load(folder);
-        settings.viewer = viewer.clone();
-        settings.theme = theme;
-        settings.save(folder)
+/// Puts each of `mine` that differs from `saved` into `current`.
+fn take_changes(current: &mut Value, saved: &Value, mine: Value) {
+    let Value::Object(mine) = mine else {
+        return;
+    };
+    for (key, value) in mine {
+        if value != saved[&key] {
+            current[&key] = value;
+        }
+    }
+}
+
+/// Writes settings over a file's, leaving keys in the file that the settings don't have.
+fn put_over(file: &mut Value, settings: Value) {
+    match (file, settings) {
+        (Value::Object(file), Value::Object(settings)) => {
+            for (key, value) in settings {
+                put_over(file.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (file, settings) => *file = settings,
     }
 }
 
@@ -450,11 +495,31 @@ impl Settings {
 pub struct RecoveryRecord {
     pub saved_path: Option<PathBuf>,
     pub project: ProjectFile,
+    /// The project's own file holds work that isn't here, so Auto Save would drop it from there.
+    #[serde(default)]
+    pub parts_missing: bool,
 }
 
 impl RecoveryRecord {
-    pub fn read(path: &Path) -> Option<Self> {
-        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    pub fn read(path: &Path) -> Result<Self, ProjectError> {
+        // The version comes first, so a copy from a newer BareClip isn't taken for a damaged one.
+        #[derive(Deserialize)]
+        struct Copy {
+            project: Version,
+        }
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        let damaged = |error: serde_json::Error| ProjectError::Damaged(error.to_string());
+        let text = fs::read(path).map_err(ProjectError::Io)?;
+        let Version { version } = serde_json::from_slice::<Copy>(&text)
+            .map_err(damaged)?
+            .project;
+        if version > CURRENT_VERSION {
+            return Err(ProjectError::TooNew(version));
+        }
+        serde_json::from_slice(&text).map_err(damaged)
     }
 }
 
@@ -468,6 +533,10 @@ pub struct Recovery {
     lock: Option<File>,
     worker: Option<JoinHandle<io::Result<()>>>,
     problem: Option<String>,
+    /// The last copy could not be written, which is only a problem worth reporting the first time.
+    failing: bool,
+    /// The copy this run's work was restored from, until this run's own is safely on disk.
+    replaces: Option<RecoveryCopy>,
 }
 
 fn lock_path(recovery: &Path) -> PathBuf {
@@ -498,6 +567,8 @@ impl Recovery {
             lock: Some(lock),
             worker: None,
             problem: None,
+            failing: false,
+            replaces: None,
         })
     }
 
@@ -509,10 +580,22 @@ impl Recovery {
     }
 
     fn finish_worker(&mut self) {
-        if let Some(worker) = self.worker.take()
-            && let Ok(Err(error)) = worker.join()
-        {
-            self.problem = Some(format!("Your work could not be autosaved. {error}"));
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        match worker.join() {
+            Ok(Ok(())) => {
+                self.failing = false;
+                if let Some(old) = self.replaces.take() {
+                    old.discard();
+                }
+            }
+            Ok(Err(error)) => {
+                if !std::mem::replace(&mut self.failing, true) {
+                    self.problem = Some(format!("Your work could not be autosaved. {error}"));
+                }
+            }
+            Err(_) => {}
         }
     }
 
@@ -526,13 +609,30 @@ impl Recovery {
         self.worker = Some(thread::spawn(move || write_atomic(&path, text.as_bytes())));
     }
 
+    /// Writes the copy that takes over from the one the work was restored from, which goes once
+    /// a write has succeeded.
+    pub fn write_in_place_of(&mut self, record: &RecoveryRecord, old: RecoveryCopy) {
+        self.finish_worker();
+        self.replaces = Some(old);
+        self.write(record);
+    }
+
     /// Removes the copy, because the work is safe or was thrown away on purpose.
     pub fn clear(&mut self) {
         self.finish_worker();
+        self.failing = false;
         let _ = fs::remove_file(&self.path);
+        if let Some(old) = self.replaces.take() {
+            old.discard();
+        }
     }
 
-    /// Why the last copy could not be written, if it couldn't.
+    /// Whether the last copy could not be written, so it has to be tried again.
+    pub fn is_failing(&self) -> bool {
+        self.failing
+    }
+
+    /// Why copies can't be written, once each time that starts.
     pub fn take_problem(&mut self) -> Option<String> {
         if !self.is_busy() {
             self.finish_worker();
@@ -561,31 +661,59 @@ impl Drop for Recovery {
     }
 }
 
+/// A recovery copy left by a run that didn't close properly. Holding its lock keeps other windows
+/// from offering it as well, and letting go of it without discarding it leaves it for a later run.
+pub struct RecoveryCopy {
+    path: PathBuf,
+    /// When it was last written.
+    pub written: SystemTime,
+    lock: File,
+}
+
+impl RecoveryCopy {
+    pub fn read(&self) -> Result<RecoveryRecord, ProjectError> {
+        RecoveryRecord::read(&self.path)
+    }
+
+    /// Removes the copy, because it has been dealt with.
+    pub fn discard(self) {
+        let Self { path, lock, .. } = self;
+        // The copy goes before its lock does, so no other window can take it in between.
+        let _ = fs::remove_file(&path);
+        drop(lock);
+        let _ = fs::remove_file(lock_path(&path));
+    }
+}
+
 /// Recovery copies left by runs that didn't close properly, newest first.
-pub fn orphaned_recoveries(app_folder: &Path) -> Vec<PathBuf> {
+pub fn orphaned_recoveries(app_folder: &Path) -> Vec<RecoveryCopy> {
     let Ok(entries) = fs::read_dir(app_folder.join(RECOVERY_FOLDER)) else {
         return Vec::new();
     };
-    let mut found: Vec<(SystemTime, PathBuf)> = entries
+    let mut found: Vec<RecoveryCopy> = entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
             path.extension()
                 .is_some_and(|extension| extension == RECOVERY_EXTENSION)
         })
-        .filter(|path| {
-            open_lock(&lock_path(path))
-                .is_ok_and(|lock| !matches!(lock.try_lock(), Err(TryLockError::WouldBlock)))
-        })
-        .map(|path| {
-            let modified = fs::metadata(&path)
+        .filter_map(|path| {
+            let lock = open_lock(&lock_path(&path)).ok()?;
+            if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
+                return None;
+            }
+            let written = fs::metadata(&path)
                 .and_then(|metadata| metadata.modified())
                 .unwrap_or(UNIX_EPOCH);
-            (modified, path)
+            Some(RecoveryCopy {
+                path,
+                written,
+                lock,
+            })
         })
         .collect();
-    found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    found.into_iter().map(|(_, path)| path).collect()
+    found.sort_by_key(|copy| std::cmp::Reverse(copy.written));
+    found
 }
 
 /// How long a half-written file must have been left before it counts as left behind by a run
@@ -623,7 +751,7 @@ pub fn remove_left_behind_writes(app_folder: &Path) {
     }
 }
 
-/// Removes a recovery copy that has been dealt with.
+/// Removes a recording's marker that has been dealt with.
 pub fn discard_recovery(path: &Path) {
     let _ = fs::remove_file(path);
     let _ = fs::remove_file(lock_path(path));
@@ -790,13 +918,15 @@ mod tests {
                 name: name.to_owned(),
                 ..ProjectFile::default()
             },
+            parts_missing: false,
         }
     }
 
     #[test]
     fn the_player_and_an_editor_each_save_only_their_own_choices() {
         let folder = temporary_folder("settings-shared");
-        let mut editor = Settings::load(&folder);
+        let mut read = Settings::load(&folder);
+        let mut editor = read.clone();
         let place = WindowPlace {
             left: 10,
             top: 20,
@@ -812,25 +942,179 @@ mod tests {
             jump_forward: 30,
             ..ViewerSettings::default()
         };
-        Settings::save_from_viewer(&folder, &viewer, ThemeSetting::Dark).unwrap();
+        let mut player = Settings {
+            viewer: viewer.clone(),
+            theme: ThemeSetting::Dark,
+            ..read.clone()
+        };
+        let mut player_read = read.clone();
+        player.save_changes(&mut player_read, &folder).unwrap();
 
         // The editor read the file before the player saved, and saves afterwards.
         editor.auto_save = true;
-        editor.save_from_editor(&folder).unwrap();
+        editor.save_changes(&mut read, &folder).unwrap();
 
         let saved = Settings::load(&folder);
         assert!(saved.auto_save, "the editor's change is kept");
         assert_eq!(saved.viewer, viewer, "the player's changes are kept");
-        assert_eq!(editor.viewer, viewer, "the editor's copy catches up");
+        assert_eq!(saved.theme, ThemeSetting::Dark, "and so is its theme");
 
-        Settings::save_from_viewer(&folder, &ViewerSettings::default(), ThemeSetting::Light)
-            .unwrap();
+        player.viewer = ViewerSettings::default();
+        player.theme = ThemeSetting::Light;
+        player.save_changes(&mut player_read, &folder).unwrap();
         let saved = Settings::load(&folder);
         assert!(
             saved.auto_save,
             "the player leaves the editor's choices alone"
         );
+        assert_eq!(saved.viewer, ViewerSettings::default());
         assert_eq!(saved.theme, ThemeSetting::Light, "the theme is shared");
+    }
+
+    #[test]
+    fn a_camera_and_its_size_are_saved_together() {
+        let folder = temporary_folder("settings-camera");
+        let mut first_read = Settings::load(&folder);
+        let mut second_read = first_read.clone();
+        let first = Settings {
+            camera: Some("Desk camera".to_owned()),
+            camera_mode: Some(CameraModeChoice {
+                width: 1280,
+                height: 720,
+                rate: (30, 1),
+            }),
+            ..first_read.clone()
+        };
+        first.save_changes(&mut first_read, &folder).unwrap();
+
+        // Neither window had a size picked, so only the camera differs in the second.
+        let second = Settings {
+            camera: Some("Laptop camera".to_owned()),
+            ..second_read.clone()
+        };
+        second.save_changes(&mut second_read, &folder).unwrap();
+
+        let saved = Settings::load(&folder);
+        assert_eq!(saved.camera, second.camera);
+        assert_eq!(saved.camera_mode, None, "the other camera's size goes");
+    }
+
+    #[test]
+    fn a_damaged_or_missing_settings_file_gets_every_setting() {
+        let folder = temporary_folder("settings-repaired");
+        let mut read = Settings {
+            auto_save: true,
+            ..Settings::default()
+        };
+        let mut settings = read.clone();
+        for countdown in [false, true] {
+            settings.countdown = countdown;
+            settings.save_changes(&mut read, &folder).unwrap();
+            assert_eq!(Settings::load(&folder), settings);
+            fs::write(folder.join(SETTINGS_FILE), "not json").unwrap();
+        }
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_left_alone_and_saved_next_time() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = temporary_folder("settings-held");
+        let mut read = Settings::default();
+        let mut settings = Settings {
+            auto_save: true,
+            ..Settings::default()
+        };
+        settings.save_changes(&mut read, &folder).unwrap();
+        let before = fs::read(folder.join(SETTINGS_FILE)).unwrap();
+        let held = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(folder.join(SETTINGS_FILE))
+            .unwrap();
+
+        settings.countdown = false;
+        assert!(settings.save_changes(&mut read, &folder).is_err());
+
+        drop(held);
+        assert_eq!(fs::read(folder.join(SETTINGS_FILE)).unwrap(), before);
+        settings.save_changes(&mut read, &folder).unwrap();
+        assert_eq!(Settings::load(&folder), settings, "the change isn't lost");
+    }
+
+    /// Says which folder, and which of the settings, a saving helper process works on.
+    const SAVER_FOLDER: &str = "BARECLIP_TEST_SETTINGS_FOLDER";
+    const SAVER_NUMBER: &str = "BARECLIP_TEST_SETTINGS_NUMBER";
+    const SAVERS: usize = 4;
+
+    /// Not a test of its own: `windows_saving_at_the_same_moment_keep_each_others_changes` runs
+    /// it in processes of their own, each changing one setting again and again.
+    #[test]
+    fn save_one_setting_again_and_again() {
+        let Some(folder) = std::env::var_os(SAVER_FOLDER).map(PathBuf::from) else {
+            return;
+        };
+        let number: usize = std::env::var(SAVER_NUMBER).unwrap().parse().unwrap();
+        let mut read = Settings::load(&folder);
+        let mut settings = read.clone();
+        fs::write(folder.join(format!("ready-{number}")), "").unwrap();
+        while !folder.join("go").exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fn setting(settings: &mut Settings, number: usize) -> &mut u32 {
+            match number {
+                0 => &mut settings.screen_frame_rate,
+                1 => &mut settings.viewer.volume,
+                2 => &mut settings.stop_key.key,
+                _ => &mut settings.pause_key.key,
+            }
+        }
+        for value in 1000..1050 {
+            *setting(&mut settings, number) = value;
+            settings.save_changes(&mut read, &folder).unwrap();
+            let mut saved = Settings::load(&folder);
+            assert_eq!(*setting(&mut saved, number), value, "setting {number}");
+        }
+    }
+
+    #[test]
+    fn windows_saving_at_the_same_moment_keep_each_others_changes() {
+        let folder = temporary_folder("settings-together");
+        let savers: Vec<_> = (0..SAVERS)
+            .map(|number| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "storage::tests::save_one_setting_again_and_again",
+                    ])
+                    .env(SAVER_FOLDER, &folder)
+                    .env(SAVER_NUMBER, number.to_string())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("the helper starts")
+            })
+            .collect();
+        let started = Instant::now();
+        while !(0..SAVERS).all(|number| folder.join(format!("ready-{number}")).exists())
+            && started.elapsed() < Duration::from_secs(30)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Written even if one never got ready, so none is left waiting.
+        fs::write(folder.join("go"), "").unwrap();
+        for mut saver in savers {
+            assert!(saver.wait().unwrap().success(), "a change was lost");
+        }
+        let saved = Settings::load(&folder);
+        assert_eq!(
+            [
+                saved.screen_frame_rate,
+                saved.viewer.volume,
+                saved.stop_key.key,
+                saved.pause_key.key,
+            ],
+            [1049; SAVERS]
+        );
     }
 
     #[test]
@@ -969,7 +1253,9 @@ mod tests {
             },
         };
 
-        settings.save(&folder).expect("they can be saved");
+        settings
+            .save_changes(&mut Settings::default(), &folder)
+            .expect("they can be saved");
 
         assert_eq!(Settings::load(&folder), settings);
     }
@@ -1109,13 +1395,14 @@ mod tests {
         crashed.write(&record("lost work"));
         crashed.abandon();
 
-        let found = orphaned_recoveries(&folder);
+        let mut found = orphaned_recoveries(&folder);
 
         assert_eq!(found.len(), 1);
-        let back = RecoveryRecord::read(&found[0]).expect("it can be read");
+        let copy = found.remove(0);
+        let back = copy.read().expect("it can be read");
         assert_eq!(back, record("lost work"));
 
-        discard_recovery(&found[0]);
+        copy.discard();
         assert!(orphaned_recoveries(&folder).is_empty());
     }
 
@@ -1152,7 +1439,7 @@ mod tests {
 
         let found = orphaned_recoveries(&folder);
 
-        let first = RecoveryRecord::read(&found[0]).expect("it can be read");
+        let first = found[0].read().expect("it can be read");
         assert_eq!(first.project.name, "newer");
     }
 
@@ -1265,7 +1552,7 @@ mod tests {
 
         let found = orphaned_recoveries(&folder);
         assert_eq!(found.len(), 1);
-        let back = RecoveryRecord::read(&found[0]).expect("it can be read");
+        let back = found[0].read().expect("it can be read");
         assert_eq!(back.project.name, "from another process");
     }
 }
