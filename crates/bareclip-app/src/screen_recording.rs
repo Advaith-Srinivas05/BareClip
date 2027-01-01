@@ -25,9 +25,10 @@ use super::camera_recording::{
     microphone_choice,
 };
 use super::recording::{
-    COLUMN_GAP, GROUP_GAP, MicSource, PICTURE_WIDTH, TIME_WIDTH, WIDE_BAR_WIDTH, choice_heading,
-    folder_box, in_column, local_time, meter_fill, pause_button, picture_spot, place_bar,
-    recording_name, shown_microphone, sound_switch, stop_button, time_label, unused_path,
+    COLUMN_GAP, GROUP_GAP, MicSource, PICTURE_WIDTH, Recorded, TIME_WIDTH, WIDE_BAR_WIDTH,
+    choice_heading, folder_box, in_column, local_time, meter_fill, pause_button, picture_spot,
+    place_bar, recording_name, shown_microphone, sound_switch, stop_button, time_label,
+    unused_path,
 };
 use super::*;
 use crate::{
@@ -57,6 +58,8 @@ const GRIP_WIDTH: f32 = 16.0;
 const FOLD_WIDTH: f32 = 24.0;
 /// The room above the camera's picture in the overlay.
 const CAMERA_GAP: f32 = 6.0;
+/// A line in the overlay that says the camera or a sound was lost.
+const LOST_HEIGHT: f32 = 20.0;
 /// Which corner the camera lands in over the screen.
 const CAMERA_CORNER: CanvasCorner = CanvasCorner::BottomRight;
 
@@ -83,6 +86,7 @@ pub(super) fn open_real_pc_sound() -> Result<MicSource, String> {
         queue: input.take_queue(),
         rate: input.sample_rate(),
         level: input.level(),
+        listening: Some(input.listening()),
         _keep: Box::new(input),
     })
 }
@@ -93,6 +97,7 @@ pub(super) fn open_real_app_sound(source: Source) -> Result<MicSource, String> {
         queue: sound.take_queue(),
         rate: sound.sample_rate(),
         level: sound.level(),
+        listening: None,
         _keep: Box::new(sound),
     })
 }
@@ -183,6 +188,8 @@ struct Shown {
     paused: bool,
     microphone_muted: Option<bool>,
     folded: bool,
+    /// The camera and the sound that have stopped coming, if they have.
+    lost: [Option<&'static str>; 2],
     /// Whether the camera's picture shows, or `None` without a camera.
     camera_shown: Option<bool>,
 }
@@ -265,6 +272,40 @@ impl ScreenBar {
         !matches!(self.stage, ScreenStage::Waiting)
     }
 
+    /// Whether any of its files can't be written any more.
+    pub(super) fn has_ended(&self) -> bool {
+        let ScreenStage::Recording(live) = &self.stage else {
+            return false;
+        };
+        live.recording.has_ended()
+            || (live.camera.as_ref()).is_some_and(|camera| camera.recording.has_ended())
+            || (live.microphone_file.as_ref()).is_some_and(|file| file.recording.has_ended())
+    }
+
+    /// Whether the camera beside the screen has stopped while recording, in words.
+    pub(super) fn camera_lost(&self) -> Option<&'static str> {
+        let recording = matches!(self.stage, ScreenStage::Recording(_));
+        let failed =
+            |pick: &CameraPick| matches!(pick.state(), bareclip_capture::CameraState::Failed(_));
+        (recording && self.camera.as_ref().is_some_and(failed)).then_some(text::CAMERA_LOST)
+    }
+
+    /// The sound that has stopped coming while recording, in words. A microphone that is switched
+    /// off isn't missed.
+    pub(super) fn sound_lost(&self) -> Option<&'static str> {
+        let ScreenStage::Recording(live) = &self.stage else {
+            return None;
+        };
+        let lost = |source: &Option<Result<MicSource, String>>| matches!(source, Some(Ok(source)) if source.is_lost());
+        let microphone = live.microphone_muted() == Some(false) && lost(&self.microphone);
+        match (microphone, lost(&self.pc_sound)) {
+            (true, true) => Some(text::ALL_SOUND_LOST),
+            (true, false) => Some(text::MICROPHONE_LOST),
+            (false, true) => Some(text::PC_SOUND_LOST),
+            (false, false) => None,
+        }
+    }
+
     fn chosen_name(&self) -> String {
         self.chosen
             .and_then(|source| self.offered.iter().find(|offered| offered.source == source))
@@ -333,31 +374,6 @@ pub(super) fn shrunk(picture: &bareclip_capture::Picture, width: u32) -> egui::C
         }
     }
     egui::ColorImage::from_rgba_unmultiplied([out_width, out_height], &rgba)
-}
-
-/// Whether a recording finished. If so, its marker goes, and otherwise what went wrong is noted,
-/// and the marker stays so it's offered on the next start.
-fn finished<T>(
-    stopped: Result<T, bareclip_media::MediaError>,
-    path: &Path,
-    marker: Option<RecordingMarker>,
-    problems: &mut Vec<String>,
-) -> bool {
-    match stopped {
-        Ok(_) => {
-            if let Some(marker) = marker {
-                marker.finish();
-            }
-            true
-        }
-        Err(error) => {
-            problems.push(format!(
-                "{} could not be finished, but what was recorded is in it. {error}",
-                path.display()
-            ));
-            false
-        }
-    }
 }
 
 /// Where the camera's box sits over a picture of the screen, the way it will land: Picture in
@@ -715,7 +731,8 @@ impl Editor {
         }
     }
 
-    /// Finishes the files and adds them to the project.
+    /// Finishes the files and adds every one that holds something to the project, saying what went
+    /// wrong with any that didn't make it to the end.
     pub(super) fn stop_screen_recording(&mut self, ctx: &egui::Context) {
         let Some(bar) = self.screen_bar.take() else {
             return;
@@ -739,12 +756,11 @@ impl Editor {
         drop(keys);
         hotkeys::hide_from_captures(false);
         let mut problems = Vec::new();
-        let screen_done = finished(recording.stop(), &path, marker, &mut problems);
-        let camera_path = camera.and_then(|camera| {
-            let stopped = camera.recording.stop();
-            finished(stopped, &camera.path, camera.marker, &mut problems).then_some(camera.path)
-        });
-        let microphone_path = microphone_file.and_then(|file| {
+        let screen = Recorded::new(recording.stop(), path, marker);
+        let camera =
+            camera.map(|file| Recorded::new(file.recording.stop(), file.path, file.marker));
+        let microphone = microphone_file.and_then(|file| {
+            let ended = file.recording.has_ended();
             let stopped = file.recording.stop();
             if !file.heard {
                 // Silent all along, so there's nothing to add.
@@ -752,100 +768,64 @@ impl Editor {
                     marker.finish();
                 }
                 let _ = std::fs::remove_file(&file.path);
+                if let (true, Err(error)) = (ended, stopped) {
+                    problems.push(format!("The microphone's file stopped early. {error}"));
+                }
                 return None;
             }
-            finished(stopped, &file.path, file.marker, &mut problems).then_some(file.path)
+            Some(Recorded::new(stopped, file.path, file.marker))
         });
-        if !problems.is_empty() {
-            self.notice = Some(problems.join(" "));
+        let screen = self.keep_recorded(ctx, screen, &mut problems);
+        let camera = camera.and_then(|file| self.keep_recorded(ctx, file, &mut problems));
+        let microphone = microphone.and_then(|file| self.keep_recorded(ctx, file, &mut problems));
+        let kept = screen.is_some() || camera.is_some() || microphone.is_some();
+        if kept {
+            self.place_screen_recording(screen, camera, microphone, lands_at);
         }
-        if !screen_done {
-            return;
-        }
-        match camera_path {
-            Some(camera_path) => self.add_screen_and_camera(
-                ctx,
-                &path,
-                &camera_path,
-                microphone_path.as_deref(),
-                lands_at,
-            ),
-            None => self.add_recording(ctx, &path, lands_at),
-        }
+        self.tell_recording_problems(ctx, problems, kept);
     }
 
-    /// Puts a screen, camera and microphone recorded together in My media and on new rows at
-    /// `at`, moving nothing, as one step to undo: the screen at full size, the camera over it in
-    /// its corner at Picture in picture's size, and the microphone on a sound row.
-    fn add_screen_and_camera(
+    /// Puts whichever of a screen, camera and microphone recorded together there are on new rows
+    /// at `at`, moving nothing, as one step to undo: the screen at full size, the camera over it
+    /// in its corner at Picture in picture's size, or at full size without a screen under it, and
+    /// the microphone on a sound row.
+    fn place_screen_recording(
         &mut self,
-        ctx: &egui::Context,
-        screen: &Path,
-        camera: &Path,
-        microphone: Option<&Path>,
+        screen: Option<(MediaId, TimeRange)>,
+        camera: Option<(MediaId, TimeRange)>,
+        microphone: Option<(MediaId, TimeRange)>,
         at: Ticks,
     ) {
-        let mut loaded = Vec::new();
-        for path in [Some(screen), Some(camera), microphone]
-            .into_iter()
-            .flatten()
-        {
-            match self.load(ctx, path) {
-                Ok(mut entry) => {
-                    entry.recorded = true;
-                    let id = entry.id;
-                    self.media.push(entry);
-                    loaded.push(self.full_range(id).map(|range| (id, range)));
-                }
-                Err(error) => {
-                    let name = path
-                        .file_name()
-                        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                    self.notice = Some(format!("{name} could not be opened. {error}"));
-                    loaded.push(None);
-                }
-            }
-        }
-        let recorded = |found: Option<&Option<(MediaId, TimeRange)>>| {
-            found
-                .copied()
-                .flatten()
-                .filter(|(_, range)| range.duration().0 > 0)
-        };
-        let (screen, camera, microphone) = (
-            recorded(loaded.first()),
-            recorded(loaded.get(1)),
-            recorded(loaded.get(2)),
-        );
-        let Some((screen_id, screen_range)) = screen else {
-            self.notice
-                .get_or_insert_with(|| "Nothing was recorded.".to_owned());
-            return;
-        };
         self.record();
-        let screen_clip =
-            self.project
-                .tracks
-                .place(screen_id, screen_range, at, TrackTarget::New(0));
-        // The screen sets an empty project's size, being the main picture.
-        self.settle_canvas();
-        if let Some((camera_id, camera_range)) = camera {
+        let screen_clip = screen.map(|(id, range)| {
             let clip = self
                 .project
                 .tracks
-                .place(camera_id, camera_range, at, TrackTarget::New(0));
+                .place(id, range, at, TrackTarget::New(0));
+            // The screen sets an empty project's size, being the main picture.
+            self.settle_canvas();
+            clip
+        });
+        let camera_clip = camera.map(|(id, range)| {
+            let clip = self
+                .project
+                .tracks
+                .place(id, range, at, TrackTarget::New(0));
             let canvas = self.project.canvas.size();
-            if let Some(size) = self.video_size(camera_id) {
+            if screen_clip.is_some()
+                && let Some(size) = self.video_size(id)
+            {
                 let placed = Placement::default().in_corner(CAMERA_CORNER, size, canvas);
                 self.project.tracks.set_placement(clip, placed);
             }
-        }
-        if let Some((microphone_id, microphone_range)) = microphone {
+            clip
+        });
+        let microphone_clip = microphone.map(|(id, range)| {
             let tracks = &mut self.project.tracks;
             let row = TrackTarget::New(tracks.picture_rows());
-            tracks.place_sound(microphone_id, microphone_range, at, row);
-        }
-        self.selected = Some(screen_clip);
+            tracks.place_sound(id, range, at, row)
+        });
+        self.selected = screen_clip.or(camera_clip).or(microphone_clip);
         self.settle_canvas();
         self.after_clip_added();
     }
@@ -987,6 +967,7 @@ impl Editor {
                     paused: live.recording.is_paused(),
                     microphone_muted: live.microphone_muted(),
                     folded: live.folded,
+                    lost: self.lost,
                     camera_shown: live.camera.as_ref().map(|_| live.camera_shown),
                 },
                 live.overlay_at,
@@ -1039,6 +1020,10 @@ impl Editor {
                                 ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
                                 if let Some(choice) = recording_controls(ui, palette, shown) {
                                     asked = choice;
+                                }
+                                for lost in shown.lost.into_iter().flatten() {
+                                    ui.colored_label(palette.danger, lost)
+                                        .on_hover_text(text::lost_note(lost));
                                 }
                             });
                             if shown.camera_shown == Some(true)
@@ -1473,6 +1458,21 @@ impl Editor {
             draw_live_picture(ui.painter(), spot, picture);
         }
 
+        /// What was lost, under the overlay's controls, folded or not.
+        fn lost_line(ui: &mut egui::Ui, palette: &Palette, lost: &str) {
+            let height = LOST_HEIGHT - ui.spacing().item_spacing.y;
+            let (spot, response) =
+                ui.allocate_exact_size(vec2(ui.min_rect().width(), height), Sense::hover());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, lost));
+            ui.painter().text(
+                spot.center(),
+                egui::Align2::CENTER_CENTER,
+                lost,
+                egui::FontId::proportional(12.0),
+                palette.danger,
+            );
+        }
+
         /// The handle the overlay is dragged by. Windows moves the window itself, so it follows
         /// the pointer smoothly and stays where it's dropped.
         fn grip(ui: &mut egui::Ui, palette: &Palette) {
@@ -1509,9 +1509,11 @@ impl Editor {
             at: egui::Pos2,
             camera_picture: Option<TextureHandle>,
         ) -> Option<Asked> {
+            let mut size = overlay_size(shown.folded, shown.camera_shown);
+            size.y += LOST_HEIGHT * shown.lost.into_iter().flatten().count() as f32;
             let builder = egui::ViewportBuilder::default()
                 .with_title("BareClip recording")
-                .with_inner_size(overlay_size(shown.folded, shown.camera_shown))
+                .with_inner_size(size)
                 .with_position(at)
                 .with_decorations(false)
                 .with_resizable(false)
@@ -1559,6 +1561,9 @@ impl Editor {
                                     asked
                                 })
                                 .inner;
+                            for lost in shown.lost.into_iter().flatten() {
+                                lost_line(ui, palette, lost);
+                            }
                             if !shown.folded
                                 && shown.camera_shown == Some(true)
                                 && let Some(picture) = &camera_picture

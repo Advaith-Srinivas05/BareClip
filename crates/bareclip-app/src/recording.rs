@@ -4,9 +4,9 @@
 
 use std::any::Any;
 
-use bareclip_audio::{Level, Microphone, MicrophoneInput, SoundRecording};
+use bareclip_audio::{Level, Listening, Microphone, MicrophoneInput, SoundRecording};
 use bareclip_core::tracks::TrackTarget;
-use bareclip_media::SoundLabel;
+use bareclip_media::{MediaError, SoundLabel};
 use rtrb::Consumer;
 
 use super::*;
@@ -31,6 +31,9 @@ const START_WAIT_SECONDS: f64 = 1.0;
 const BAR_LIFT: f32 = 16.0;
 /// How often the bar redraws while it's open, for the meter and the running time.
 const BAR_REDRAW: Duration = Duration::from_millis(33);
+/// How often a recording under way is looked at while nothing is drawn, as when BareClip's window
+/// is minimised.
+const CHECK_EVERY: Duration = Duration::from_millis(250);
 const FOLDER_NAME: &str = "BareClip recordings";
 /// How wide the running time is kept, so the buttons beside it don't move as it grows.
 pub(super) const TIME_WIDTH: f32 = 72.0;
@@ -55,8 +58,41 @@ pub(super) struct MicSource {
     pub queue: Option<Consumer<f32>>,
     pub rate: u32,
     pub level: Arc<Level>,
+    /// Whether the device still sends sound, or `None` for one program's sound, which has no
+    /// device to lose.
+    pub listening: Option<Arc<Listening>>,
     /// Whatever keeps the sound coming, dropped when the bar closes.
     pub _keep: Box<dyn Any>,
+}
+
+impl MicSource {
+    pub(super) fn is_lost(&self) -> bool {
+        self.listening
+            .as_ref()
+            .is_some_and(|listening| listening.is_lost())
+    }
+}
+
+/// A recorded file that is no longer being written.
+pub(super) struct Recorded {
+    path: PathBuf,
+    marker: Option<RecordingMarker>,
+    /// Why it ended early, if it did. It still holds what was recorded until then.
+    problem: Option<MediaError>,
+}
+
+impl Recorded {
+    pub(super) fn new<T>(
+        stopped: Result<T, MediaError>,
+        path: PathBuf,
+        marker: Option<RecordingMarker>,
+    ) -> Self {
+        Self {
+            path,
+            marker,
+            problem: stopped.err(),
+        }
+    }
 }
 
 /// Opens a microphone by name, or the default for `None`.
@@ -176,6 +212,7 @@ pub(super) fn open_real_microphone(name: Option<&str>) -> Result<MicSource, Stri
         queue: input.take_queue(),
         rate: input.sample_rate(),
         level: input.level(),
+        listening: Some(input.listening()),
         _keep: Box::new(input),
     })
 }
@@ -228,6 +265,19 @@ pub(super) struct RecordBar {
 impl RecordBar {
     pub(super) fn is_recording(&self) -> bool {
         !matches!(self.stage, BarStage::Waiting)
+    }
+
+    /// Whether nothing more can be recorded, because the file can't be written any more or the
+    /// microphone is gone.
+    pub(super) fn has_ended(&self) -> bool {
+        let BarStage::Recording(live) = &self.stage else {
+            return false;
+        };
+        live.recording.has_ended() || self.microphone_lost()
+    }
+
+    fn microphone_lost(&self) -> bool {
+        self.source.as_ref().is_ok_and(MicSource::is_lost)
     }
 
     /// Why the microphone can't be used, if it can't.
@@ -339,6 +389,11 @@ pub(super) fn unused_path(folder: &Path, name: &str) -> PathBuf {
         .unwrap_or(path)
 }
 
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
 /// Year, month, day, hour, minute and second.
 pub(super) type LocalTime = (u16, u16, u16, u16, u16, u16);
 
@@ -405,10 +460,41 @@ impl Editor {
         }
     }
 
-    /// The Record panel, in the left panel: one card for each way of recording.
-    pub(super) fn record_panel(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        let busy = self
-            .record_bar
+    /// Looks after whatever is recording, before every frame and also while nothing is drawn. A
+    /// recording that can't go on is stopped at once, so it's known before more is lost, and
+    /// keeps what it has.
+    pub(super) fn check_recordings(&mut self, ctx: &egui::Context) {
+        if self.record_bar.as_ref().is_some_and(RecordBar::has_ended) {
+            self.stop_recording(ctx);
+        }
+        if (self.camera_bar.as_ref()).is_some_and(super::camera_recording::CameraBar::has_ended) {
+            self.stop_camera_recording(ctx);
+        }
+        if (self.screen_bar.as_ref()).is_some_and(super::screen_recording::ScreenBar::has_ended) {
+            self.stop_screen_recording(ctx);
+        }
+        // What is left is worth going on with when a sound or the camera beside a screen is lost,
+        // so that is only said.
+        let lost = match (&self.screen_bar, &self.camera_bar) {
+            (Some(bar), _) => [bar.camera_lost(), bar.sound_lost()],
+            (None, Some(bar)) => [None, bar.sound_lost()],
+            (None, None) => [None, None],
+        };
+        for (lost, before) in lost.into_iter().zip(self.lost) {
+            if let Some(lost) = lost
+                && Some(lost) != before
+            {
+                self.notice = Some(text::lost_note(lost).to_owned());
+            }
+        }
+        self.lost = lost;
+        if self.is_recording() {
+            ctx.request_repaint_after(CHECK_EVERY);
+        }
+    }
+
+    fn is_recording(&self) -> bool {
+        self.record_bar
             .as_ref()
             .is_some_and(RecordBar::is_recording)
             || self
@@ -418,7 +504,12 @@ impl Editor {
             || self
                 .camera_bar
                 .as_ref()
-                .is_some_and(super::camera_recording::CameraBar::is_recording);
+                .is_some_and(super::camera_recording::CameraBar::is_recording)
+    }
+
+    /// The Record panel, in the left panel: one card for each way of recording.
+    pub(super) fn record_panel(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let busy = self.is_recording();
         let screen = components::choice_card(
             ui,
             palette,
@@ -576,6 +667,10 @@ impl Editor {
         if matches!(bar.stage, BarStage::Starting { .. }) && self.preview.is_playing() {
             self.toggle_playback();
         }
+        let mut problems = Vec::new();
+        if bar.microphone_lost() {
+            problems.push(text::VOICE_OVER_LOST.to_owned());
+        }
         let BarStage::Recording(live) = bar.stage else {
             return;
         };
@@ -589,46 +684,129 @@ impl Editor {
         if playing_along && self.preview.is_playing() {
             self.toggle_playback();
         }
-        match recording.stop() {
-            Ok(_) => {
-                if let Some(marker) = marker {
-                    marker.finish();
-                }
-                self.add_recording(ctx, &path, lands_at);
+        let file = Recorded::new(recording.stop(), path, marker);
+        self.finish_single_recording(ctx, file, lands_at, problems);
+    }
+
+    /// Adds a recording of one file to the project, and says what went wrong, if anything did.
+    pub(super) fn finish_single_recording(
+        &mut self,
+        ctx: &egui::Context,
+        file: Recorded,
+        lands_at: Ticks,
+        mut problems: Vec<String>,
+    ) {
+        let kept = self.keep_recorded(ctx, file, &mut problems);
+        if let Some((id, range)) = kept {
+            self.place_recording(id, range, lands_at);
+        }
+        self.tell_recording_problems(ctx, problems, kept.is_some());
+    }
+
+    /// Puts a recorded file in My media and gives its clip, or nothing if nothing in it can be
+    /// used. What went wrong is noted in `problems`.
+    pub(super) fn keep_recorded(
+        &mut self,
+        ctx: &egui::Context,
+        file: Recorded,
+        problems: &mut Vec<String>,
+    ) -> Option<(MediaId, TimeRange)> {
+        let Recorded {
+            path,
+            marker,
+            problem,
+        } = file;
+        let loaded = self.load_recorded(ctx, &path);
+        let place = path.display();
+        match (&problem, &loaded) {
+            (None, Ok(_)) => {}
+            (None, Err(error)) => problems.push(format!("{place} can't be opened. {error}")),
+            (Some(problem), Ok(Some(_))) => {
+                problems.push(format!("{} stopped early. {problem}", name_of(&path)));
             }
-            Err(error) => {
-                self.notice = Some(format!(
-                    "The recording could not be finished. What was recorded is in {}. {error}",
-                    path.display()
+            (Some(problem), Ok(None)) => problems.push(format!(
+                "{place} stopped early, and nothing in it can be used. {problem}"
+            )),
+            (Some(problem), Err(_)) => {
+                problems.push(format!(
+                    "{place} stopped early and can't be opened. {problem}"
                 ));
             }
         }
+        // A file that can't be opened may be whole, on a drive that was pulled out. Its marker
+        // stays, so it's offered on the next start.
+        if let Some(marker) = marker {
+            if loaded.is_ok() {
+                marker.finish();
+            } else {
+                // Said once, however many files are on that drive.
+                problems.retain(|problem| problem != text::OFFERED_AGAIN);
+                problems.push(text::OFFERED_AGAIN.to_owned());
+            }
+        }
+        loaded.ok().flatten()
     }
 
-    /// Puts a recorded file in My media and on a new row at `at`, moving nothing, as one step to
-    /// undo: a sound row for sound, and a picture row above everything for a video.
-    pub(super) fn add_recording(&mut self, ctx: &egui::Context, path: &Path, at: Ticks) {
-        let mut entry = match self.load(ctx, path) {
-            Ok(entry) => entry,
-            Err(error) => {
-                let name = path
-                    .file_name()
-                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                self.notice = Some(format!("{name} could not be opened. {error}"));
-                return;
+    /// Says why a recording ended early, or that it holds nothing.
+    pub(super) fn tell_recording_problems(
+        &mut self,
+        ctx: &egui::Context,
+        mut problems: Vec<String>,
+        kept: bool,
+    ) {
+        if problems.is_empty() {
+            if !kept {
+                self.notice = Some("Nothing was recorded.".to_owned());
             }
-        };
+            return;
+        }
+        problems.push(
+            if kept {
+                "What was recorded until then is in the project."
+            } else {
+                "Nothing could be added to the project."
+            }
+            .to_owned(),
+        );
+        self.recording_problem = Some(problems);
+        // The taskbar button flashes for whoever is in another program.
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+        );
+    }
+
+    /// Opens a recorded file into My media and gives its clip, or `None` if it holds nothing.
+    fn load_recorded(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+    ) -> Result<Option<(MediaId, TimeRange)>, MediaError> {
+        let mut entry = self.load(ctx, path)?;
         // Made by BareClip, so it can be deleted from My media.
         entry.recorded = true;
         let id = entry.id;
         self.media.push(entry);
-        let Some(range) = self.full_range(id) else {
-            return;
-        };
-        if range.duration().0 <= 0 {
-            self.notice = Some("Nothing was recorded.".to_owned());
-            return;
+        Ok(self
+            .full_range(id)
+            .filter(|range| range.duration().0 > 0)
+            .map(|range| (id, range)))
+    }
+
+    /// Adds a recording that an earlier run didn't stop.
+    fn add_recording(&mut self, ctx: &egui::Context, path: &Path, at: Ticks) {
+        match self.load_recorded(ctx, path) {
+            Ok(Some((id, range))) => self.place_recording(id, range, at),
+            Ok(None) => self.notice = Some("Nothing was recorded.".to_owned()),
+            Err(error) => {
+                self.notice = Some(format!("{} could not be opened. {error}", name_of(path)));
+            }
         }
+    }
+
+    /// Puts a recorded clip on a new row at `at`, moving nothing, as one step to undo: a sound row
+    /// for sound, and a picture row above everything for a video.
+    fn place_recording(&mut self, id: MediaId, range: TimeRange, at: Ticks) {
         self.record();
         let sound_only = self.is_sound_only(id);
         let tracks = &mut self.project.tracks;
@@ -944,6 +1122,38 @@ impl Editor {
         if add {
             let at = self.position();
             self.add_recording(ctx, &file, at);
+        }
+    }
+
+    /// Says that a recording ended early and what became of it. Only its button closes it, not a
+    /// click beside it, because the first click on BareClip after a full-screen game may land
+    /// anywhere.
+    pub(super) fn recording_problem_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(problems) = &self.recording_problem else {
+            return;
+        };
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("recording_problem_dialog"))
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_width(RECORD_BAR_WIDTH);
+                components::dialog_title(
+                    ui,
+                    &icons::CIRCLE_ALERT,
+                    palette.danger,
+                    "The recording was cut short",
+                );
+                for problem in problems {
+                    ui.add_space(10.0);
+                    ui.label(problem);
+                }
+                ui.add_space(16.0);
+                components::dialog_buttons(ui, |ui| {
+                    close = ui.add(dialog_button(palette, "Close")).clicked();
+                });
+            });
+        if close {
+            self.recording_problem = None;
         }
     }
 

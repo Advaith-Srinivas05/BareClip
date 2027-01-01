@@ -61,7 +61,11 @@ pub(super) struct CopiedClip {
 impl CopiedClip {
     /// Whether it is a clip of one of these videos, rather than a title of its own.
     pub(super) fn is_from_any(&self, media: &[MediaId]) -> bool {
-        self.title.is_none() && media.contains(&self.clip.media)
+        self.needs_its_video() && media.contains(&self.clip.media)
+    }
+
+    pub(super) fn needs_its_video(&self) -> bool {
+        self.title.is_none()
     }
 }
 

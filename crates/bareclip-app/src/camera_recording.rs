@@ -16,7 +16,7 @@ use bareclip_capture::{
 };
 
 use super::recording::{
-    COLUMN_GAP, GROUP_GAP, HEADPHONES_NOTE, MicSource, PICTURE_WIDTH, WIDE_BAR_WIDTH,
+    COLUMN_GAP, GROUP_GAP, HEADPHONES_NOTE, MicSource, PICTURE_WIDTH, Recorded, WIDE_BAR_WIDTH,
     choice_heading, folder_box, in_column, local_time, meter, meter_fill, pause_button,
     picture_spot, place_bar, recording_name, shown_microphone, sound_switch, stop_button,
     time_label, unused_path,
@@ -372,6 +372,18 @@ impl CameraBar {
     pub(super) fn is_recording(&self) -> bool {
         !matches!(self.stage, CameraStage::Waiting)
     }
+
+    /// Whether its file can't be written any more.
+    pub(super) fn has_ended(&self) -> bool {
+        matches!(&self.stage, CameraStage::Recording(live) if live.recording.has_ended())
+    }
+
+    /// The sound that has stopped coming while recording, in words.
+    pub(super) fn sound_lost(&self) -> Option<&'static str> {
+        let recording = matches!(self.stage, CameraStage::Recording(_));
+        let lost = matches!(&self.microphone, Some(Ok(source)) if source.is_lost());
+        (recording && lost).then_some(text::MICROPHONE_LOST)
+    }
 }
 
 impl Editor {
@@ -592,20 +604,8 @@ impl Editor {
             let _ = std::fs::remove_file(&path);
             return;
         }
-        match finished {
-            Ok(_) => {
-                if let Some(marker) = marker {
-                    marker.finish();
-                }
-                self.add_recording(ctx, &path, lands_at);
-            }
-            Err(error) => {
-                self.notice = Some(format!(
-                    "The recording could not be finished. What was recorded is in {}. {error}",
-                    path.display()
-                ));
-            }
-        }
+        let file = Recorded::new(finished, path, marker);
+        self.finish_single_recording(ctx, file, lands_at, Vec::new());
     }
 
     /// Moves the bar on: the countdown ending, and the video starting to move.
@@ -745,8 +745,11 @@ impl Editor {
                                 }
                                 time_label(ui, palette, seconds);
                                 if let CameraState::Failed(problem) = &state {
-                                    ui.colored_label(palette.danger, "Camera lost")
+                                    ui.colored_label(palette.danger, text::CAMERA_LOST)
                                         .on_hover_text(problem);
+                                } else if let [_, Some(lost)] = self.lost {
+                                    ui.colored_label(palette.danger, lost)
+                                        .on_hover_text(text::lost_note(lost));
                                 } else if settings.camera_microphone {
                                     ui.allocate_ui(vec2(SLIM_METER_WIDTH, 10.0), |ui| {
                                         meter(ui, palette, bar.microphone_level);

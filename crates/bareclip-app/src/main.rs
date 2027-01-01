@@ -409,6 +409,14 @@ fn open_in_new_player(path: &std::path::Path) {
 }
 
 impl eframe::App for Shell {
+    /// Runs before every frame, and also while the window is minimised or covered, when `ui`
+    /// doesn't.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Face::Editor(editor) = &mut self.face {
+            editor.logic(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if std::mem::take(&mut self.maximize) {
             ui.ctx()
@@ -528,6 +536,72 @@ mod tests {
             "not trimming, the window shows it"
         );
         assert_eq!(SENT_ELSEWHERE.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn closing_the_editor_while_it_is_minimised_brings_it_back_to_ask_about_unsaved_work() {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        theme::install(&ctx);
+        let id = std::process::id();
+        let folder = std::env::temp_dir().join(format!("bareclip-shell-close-tests-{id}"));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let video = folder.join("clip.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=1"])
+            .args(["-c:v", "libopenh264"])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut editor = build_editor(&ctx, None, Some(folder), false);
+        editor.edit_clips(&[handoff::Handed::whole(video)]);
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| editor.show(ui));
+            output.textures_delta.clear();
+        }
+        let editors = format!("ShellTestClose{id}");
+        let mut shell = Shell {
+            face: Face::Editor(Box::new(editor)),
+            inbox: handoff::Inbox::listen(&editors, None),
+            window: None,
+            maximize: false,
+            gpu: None,
+            app_folder: None,
+            editor_prefix: editors,
+            use_sound: false,
+            open_elsewhere: |_| {},
+        };
+
+        // Minimised, eframe runs only `logic`, and closes unless that says not to.
+        let mut input = egui::RawInput::default();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                minimized: Some(true),
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut frame = eframe::Frame::_new_kittest();
+        let output = ctx.run_logic(&input, |ctx| shell.logic(ctx, &mut frame));
+
+        let asked = output
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            asked.contains(&egui::ViewportCommand::CancelClose),
+            "it stays open: {asked:?}"
+        );
+        assert!(
+            asked.contains(&egui::ViewportCommand::Minimized(false)),
+            "the question can be seen: {asked:?}"
+        );
     }
 
     #[test]

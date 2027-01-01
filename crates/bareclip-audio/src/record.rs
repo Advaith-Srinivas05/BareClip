@@ -171,6 +171,12 @@ impl SoundRecording {
         self.control.written.load(Ordering::Acquire) as f64 / f64::from(SOUND_RATE)
     }
 
+    /// Whether it ended by itself, as when the disk fills up. `stop` says why, and what was
+    /// recorded until then is in the file.
+    pub fn has_ended(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
     /// Writes what is still waiting and finishes the file.
     pub fn stop(mut self) -> Result<RecordingReport, MediaError> {
         self.finish()
@@ -180,7 +186,9 @@ impl SoundRecording {
         self.control.stop.store(true, Ordering::Release);
         match self.worker.take().map(JoinHandle::join) {
             Some(Ok(result)) => result,
-            _ => Err(MediaError::Cancelled),
+            _ => Err(MediaError::Render(
+                "The recording stopped unexpectedly.".to_owned(),
+            )),
         }
     }
 }
@@ -371,6 +379,33 @@ mod tests {
         let (_, consumer) = RingBuffer::new(16);
         let path = Path::new(r"Z:\no\such\folder\here.m4a");
         assert!(SoundRecording::start(path, consumer, 48_000, label()).is_err());
+    }
+
+    #[test]
+    fn a_recording_whose_file_cant_be_written_any_more_says_it_has_ended_and_keeps_the_rest() {
+        let path = folder("ended").join("ended.m4a");
+        let capacity = 48_000 * CHANNELS;
+        let (mut producer, consumer) = RingBuffer::new(capacity);
+        let recording = SoundRecording::start(&path, consumer, 48_000, label()).expect("it starts");
+        feed(&mut producer, 48_000, 3.0, capacity);
+        assert!(!recording.has_ended());
+
+        // Locked by someone else, the file refuses every write, as a full disk does.
+        let lock = fs::File::open(&path).expect("it can be opened");
+        lock.lock().expect("it can be locked");
+        let started = Instant::now();
+        while !recording.has_ended() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never ended");
+            for _ in 0..4_800 {
+                let _ = producer.push(0.2);
+                let _ = producer.push(0.2);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(lock);
+        recording.stop().expect_err("it says why");
+        let length = length_of(&path);
+        assert!(length > 1.5, "{length}");
     }
 
     const HELPER_FOLDER: &str = "BARECLIP_RECORDING_HELPER";

@@ -346,6 +346,36 @@ pub const WINDOWS_DEFAULT_MICROPHONE: &str = "Windows default";
 pub const ONLY_THIS_APPS_SOUND: &str = "Only this app's sound";
 /// Said after why one program's sound couldn't be listened to.
 pub const ALL_PC_SOUND_INSTEAD: &str = "All PC sound will be recorded instead.";
+/// Shown while recording, once the microphone or the PC's sound has stopped coming.
+pub const MICROPHONE_LOST: &str = "Microphone lost";
+pub const PC_SOUND_LOST: &str = "PC sound lost";
+pub const ALL_SOUND_LOST: &str = "All sound lost";
+pub const CAMERA_LOST: &str = "Camera lost";
+/// Why a voice-over stopped by itself.
+pub const VOICE_OVER_LOST: &str = "The microphone stopped being heard. It may have been unplugged.";
+
+/// Said of a recording that ended early and can't be opened.
+pub const OFFERED_AGAIN: &str =
+    "What can't be opened is offered again if it can be reached the next time BareClip starts.";
+
+/// What a lost sound or camera means for the recording under way.
+pub fn lost_note(lost: &str) -> &'static str {
+    match lost {
+        MICROPHONE_LOST => {
+            "The microphone stopped being heard, so the rest of this recording may be without it."
+        }
+        CAMERA_LOST => {
+            "The camera stopped, so its last picture stays for the rest of this recording. It may have been unplugged."
+        }
+        PC_SOUND_LOST => {
+            "The PC's sound output was changed or unplugged, so the rest of this recording may be without the PC's sound."
+        }
+        _ => {
+            "The microphone and the PC's sound stopped being heard, so the rest of this recording may be silent."
+        }
+    }
+}
+
 /// Under the size in Settings, which can't make anything larger.
 pub const SCREEN_SIZE_NOTE: &str = "Only used when what you record is larger.";
 /// Under the recording keys in Settings.

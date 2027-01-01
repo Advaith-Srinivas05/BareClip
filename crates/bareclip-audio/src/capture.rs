@@ -1,9 +1,12 @@
 //! Listens to a microphone. What it hears goes into a queue as stereo, at the microphone's own
 //! rate, for a recording to take from, and how loud it is goes to a meter.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::Instant,
 };
 
 use cpal::{
@@ -16,6 +19,15 @@ use rtrb::{Consumer, Producer, RingBuffer};
 /// recording ever lets wait.
 const QUEUE_SECONDS: usize = 4;
 const CHANNELS: usize = 2;
+/// How long a microphone may send nothing before its sound counts as missing, in milliseconds.
+const MISSING_AFTER: u64 = 500;
+/// How long a device's sound has to go on missing before it counts as lost, in milliseconds.
+const LOST_AFTER: u64 = 2_000;
+/// Looks further apart than this, in milliseconds, had the PC asleep between them. Its clock goes
+/// on, but nothing could be heard.
+const SLEPT_AFTER: u64 = 1_000;
+/// How long sound already on its way may still arrive after a device drops out, in milliseconds.
+const LAST_SOUND: u64 = 1_000;
 
 /// A microphone Windows offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +78,98 @@ impl Level {
     }
 }
 
+/// Whether sound still comes from a device, shared with whoever records it.
+#[derive(Debug)]
+pub struct Listening {
+    since: Instant,
+    /// A microphone sends sound all the time, even in a quiet room. The PC's sound only comes
+    /// while something plays.
+    always_heard: bool,
+    /// When sound last came and when the device last reported a problem, in milliseconds after
+    /// `since`, or 0 for never.
+    heard: AtomicU64,
+    failed: AtomicU64,
+    /// When this was last looked at, and since when its sound has been missing each time, or 0
+    /// for not missing. In the same milliseconds.
+    looked: AtomicU64,
+    missing_since: AtomicU64,
+}
+
+impl Listening {
+    pub fn microphone() -> Self {
+        Self::new(true)
+    }
+
+    pub fn pc_sound() -> Self {
+        Self::new(false)
+    }
+
+    fn new(always_heard: bool) -> Self {
+        Self {
+            since: Instant::now(),
+            always_heard,
+            heard: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            looked: AtomicU64::new(0),
+            missing_since: AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.since.elapsed().as_millis() as u64 + 1
+    }
+
+    /// Sound came.
+    pub fn heard(&self) {
+        self.heard.store(self.now(), Ordering::Release);
+    }
+
+    /// The device reported that it was unplugged, or is no longer the one Windows plays through.
+    pub fn failed(&self) {
+        self.failed.store(self.now(), Ordering::Release);
+    }
+
+    /// Whether the sound stopped coming, as when the device was unplugged. Looked at a few times
+    /// a second while recording, since a device takes a moment to start again after the PC sleeps.
+    pub fn is_lost(&self) -> bool {
+        self.is_lost_at(self.now())
+    }
+
+    fn is_lost_at(&self, now: u64) -> bool {
+        let missing = is_missing(
+            self.always_heard,
+            self.heard.load(Ordering::Acquire),
+            self.failed.load(Ordering::Acquire),
+            now,
+        );
+        let looked = self.looked.swap(now, Ordering::AcqRel);
+        if !missing {
+            self.missing_since.store(0, Ordering::Release);
+            return false;
+        }
+        let since = self.missing_since.load(Ordering::Acquire);
+        let slept = now.saturating_sub(looked) > SLEPT_AFTER;
+        // One found lost before the PC slept stays lost until it's heard again.
+        let was_lost = looked.saturating_sub(since) > LOST_AFTER;
+        if since == 0 || (slept && !was_lost) {
+            self.missing_since.store(now, Ordering::Release);
+            return false;
+        }
+        now.saturating_sub(since) > LOST_AFTER
+    }
+}
+
+/// A microphone is judged by its silence alone, because Windows also reports a problem when
+/// another microphone becomes the default while this one goes on working. One that hasn't been
+/// heard yet may only be slow to start.
+fn is_missing(always_heard: bool, heard: u64, failed: u64, now: u64) -> bool {
+    if always_heard {
+        heard > 0 && now.saturating_sub(heard) > MISSING_AFTER
+    } else {
+        failed > 0 && heard <= failed + LAST_SOUND
+    }
+}
+
 /// Turns a block of a device's frames into interleaved stereo. One channel is heard on both
 /// sides, and channels past the second are left out.
 pub fn to_stereo<T>(input: &[T], channels: usize, into: &mut Vec<f32>)
@@ -91,6 +195,7 @@ pub struct MicrophoneInput {
     _stream: cpal::Stream,
     sample_rate: u32,
     level: Arc<Level>,
+    listening: Arc<Listening>,
     queue: Option<Consumer<f32>>,
 }
 
@@ -130,13 +235,19 @@ impl MicrophoneInput {
         let sample_rate = config.sample_rate();
         let (producer, consumer) = RingBuffer::new(sample_rate as usize * QUEUE_SECONDS * CHANNELS);
         let level = Arc::new(Level::default());
+        let listening = Arc::new(if output {
+            Listening::pc_sound()
+        } else {
+            Listening::microphone()
+        });
+        let heard = (level.clone(), listening.clone());
         let format = config.sample_format();
         let config: cpal::StreamConfig = config.into();
         let stream = match format {
-            SampleFormat::F32 => build::<f32>(device, config, producer, level.clone()),
-            SampleFormat::I16 => build::<i16>(device, config, producer, level.clone()),
-            SampleFormat::U16 => build::<u16>(device, config, producer, level.clone()),
-            SampleFormat::I32 => build::<i32>(device, config, producer, level.clone()),
+            SampleFormat::F32 => build::<f32>(device, config, producer, heard),
+            SampleFormat::I16 => build::<i16>(device, config, producer, heard),
+            SampleFormat::U16 => build::<u16>(device, config, producer, heard),
+            SampleFormat::I32 => build::<i32>(device, config, producer, heard),
             format => Err(format!("The {what} uses an unsupported format: {format}")),
         }?;
         stream
@@ -146,6 +257,7 @@ impl MicrophoneInput {
             _stream: stream,
             sample_rate,
             level,
+            listening,
             queue: Some(consumer),
         })
     }
@@ -158,6 +270,10 @@ impl MicrophoneInput {
         self.level.clone()
     }
 
+    pub fn listening(&self) -> Arc<Listening> {
+        self.listening.clone()
+    }
+
     /// Hands over the end of the queue the sound comes out of.
     pub fn take_queue(&mut self) -> Option<Consumer<f32>> {
         self.queue.take()
@@ -168,7 +284,7 @@ fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut producer: Producer<f32>,
-    level: Arc<Level>,
+    (level, listening): (Arc<Level>, Arc<Listening>),
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + Send + 'static,
@@ -176,6 +292,7 @@ where
 {
     let channels = usize::from(config.channels);
     let mut stereo = Vec::new();
+    let failing = listening.clone();
     device
         .build_input_stream(
             config,
@@ -183,6 +300,7 @@ where
                 stereo.clear();
                 to_stereo(data, channels, &mut stereo);
                 level.note(&stereo);
+                listening.heard();
                 // Whole frames only, so the two sides never swap. A full queue means nobody is
                 // taking sound, as while the recording bar only shows the meter.
                 let room = producer.slots() / CHANNELS * CHANNELS;
@@ -190,7 +308,12 @@ where
                     let _ = producer.push(*sample);
                 }
             },
-            |_error| {},
+            move |error| {
+                // A gap in the sound is over as soon as it's reported.
+                if error.kind() != cpal::ErrorKind::Xrun {
+                    failing.failed();
+                }
+            },
             None,
         )
         .map_err(|error| format!("The sound could not be listened to: {error}"))
@@ -206,6 +329,76 @@ mod tests {
         let mut input = MicrophoneInput::open_pc_sound().expect("it opens");
         assert!(input.sample_rate() >= 8_000);
         assert!(input.take_queue().is_some());
+    }
+
+    /// Looks at a device ten times a second, as a recording does, and gives when it was lost.
+    fn lost_at(listening: &Listening, from: u64, to: u64) -> Option<u64> {
+        (from..to)
+            .step_by(100)
+            .find(|&now| listening.is_lost_at(now))
+    }
+
+    #[test]
+    fn a_microphone_is_lost_once_its_sound_stops_coming() {
+        let listening = Listening::microphone();
+        assert_eq!(
+            lost_at(&listening, 1, 60_000),
+            None,
+            "it may be slow to start"
+        );
+        listening.heard.store(60_000, Ordering::Release);
+        listening.failed.store(59_000, Ordering::Release);
+        assert_eq!(
+            lost_at(&listening, 60_000, 60_500),
+            None,
+            "another microphone became the default, and this one goes on"
+        );
+        let lost = lost_at(&listening, 60_500, 70_000).expect("with no word from Windows");
+        assert!((62_000..63_000).contains(&lost), "{lost}");
+    }
+
+    #[test]
+    fn a_microphone_unplugged_while_the_pc_slept_is_lost_soon_after_it_wakes() {
+        let listening = Listening::microphone();
+        listening.heard.store(10_000, Ordering::Release);
+        // The sound goes a moment before the PC is asleep, and the PC wakes much later.
+        assert_eq!(lost_at(&listening, 10_000, 12_000), None);
+        let lost = lost_at(&listening, 900_000, 910_000).expect("it never came back");
+        assert!((902_000..903_000).contains(&lost), "{lost}");
+        assert!(
+            listening.is_lost_at(2_000_000),
+            "and sleeping again doesn't bring it back"
+        );
+    }
+
+    #[test]
+    fn a_microphone_that_was_quiet_while_the_pc_slept_is_not_lost() {
+        let mut listening = Listening::microphone();
+        listening.heard();
+        // The clock goes on while the PC sleeps, and the microphone starts again after it.
+        listening.since = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .expect("the PC has been on for a minute");
+        assert!(!listening.is_lost(), "the first look after waking");
+        listening.heard();
+        assert!(!listening.is_lost());
+    }
+
+    #[test]
+    fn the_pc_sound_is_lost_only_when_its_device_says_so() {
+        let listening = Listening::pc_sound();
+        listening.heard.store(10_000, Ordering::Release);
+        assert_eq!(
+            lost_at(&listening, 10_000, 60_000),
+            None,
+            "nothing plays, so nothing comes"
+        );
+        listening.failed.store(60_000, Ordering::Release);
+        // What was on its way comes after.
+        listening.heard.store(60_500, Ordering::Release);
+        assert!(lost_at(&listening, 60_000, 70_000).is_some());
+        listening.heard.store(70_000, Ordering::Release);
+        assert_eq!(lost_at(&listening, 70_000, 80_000), None, "it carried on");
     }
 
     #[test]

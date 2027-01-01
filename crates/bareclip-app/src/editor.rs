@@ -772,6 +772,11 @@ pub struct Editor {
     restored_copy: Option<RecoveryCopy>,
     /// Recordings that runs didn't stop, waiting to be offered.
     cut_short: Vec<storage::CutShort>,
+    /// Why the last recording ended early, until it has been read.
+    recording_problem: Option<Vec<String>>,
+    /// The camera beside a screen and the sound that have stopped coming in the recording under
+    /// way, as it's shown.
+    lost: [Option<&'static str>; 2],
     /// The recording bar, while it is open.
     record_bar: Option<recording::RecordBar>,
     /// Where the picture's area was last drawn, which the recording bar floats over.
@@ -1085,6 +1090,8 @@ impl Editor {
             offered_work: None,
             restored_copy: None,
             cut_short: Vec::new(),
+            recording_problem: None,
+            lost: [None, None],
             record_bar: None,
             stage_rect: egui::Rect::NOTHING,
             open_microphone: recording::open_real_microphone,
@@ -1217,8 +1224,10 @@ impl Editor {
         self.current_file() != self.baseline
     }
 
-    /// Does something that would replace the project, asking first if that would lose work.
+    /// Does something that would replace the project, asking first if that would lose work. A
+    /// recording under way is finished and added before that, so it is part of what is asked about.
     fn leave_project(&mut self, ctx: &egui::Context, reason: LeaveFor) {
+        self.finish_recordings(ctx);
         self.flush_auto_save();
         if self.has_unsaved_changes() {
             self.leave_for = Some(reason);
@@ -1307,6 +1316,13 @@ impl Editor {
             library: Vec::new(),
         };
         self.history = History::default();
+        // A change still under way would go into the next project's undo.
+        self.title_before = None;
+        self.stage_before = None;
+        // Copied titles stand on their own, but a clip is nothing without its video.
+        if self.clipboard.iter().any(CopiedClip::needs_its_video) {
+            self.clipboard.clear();
+        }
         self.selected = None;
         self.selected_gap = None;
         self.selected_media.clear();
@@ -1775,13 +1791,21 @@ impl Editor {
         }
         // A recording is finished and added first, so it is in the project the save question
         // asks about.
+        let hidden = ctx.input(|input| input.viewport().visible() == Some(false));
+        let already_told = self.recording_problem.is_some() && !hidden;
         self.finish_recordings(ctx);
         self.flush_auto_save();
         if self.has_unsaved_changes() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leave_for = Some(LeaveFor::CloseWindow);
-        } else {
+        } else if self.recording_problem.is_none() || already_told {
             self.clear_recovery();
+            return;
+        }
+        // It stays open to ask, or to say why a recording ended early.
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 
@@ -3463,16 +3487,27 @@ impl Editor {
 
     /// Asks for sound to add to the project, as the lane under the rows offers.
     fn pick_audio(&mut self, ctx: &egui::Context) {
-        let before: Vec<MediaId> = self.media.iter().map(|entry| entry.id).collect();
         let picked = rfd::FileDialog::new()
             .set_title("Add audio")
             .add_filter("Audio files", &text::AUDIO_EXTENSIONS)
             .add_filter("All files", &["*"])
             .pick_files();
-        let Some(paths) = picked else {
+        if let Some(paths) = picked {
+            self.add_audio(ctx, &paths);
+        }
+    }
+
+    /// Adds files to the project and puts them on the end of the timeline.
+    fn add_audio(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+        let before: Vec<MediaId> = self.media.iter().map(|entry| entry.id).collect();
+        self.import(ctx, paths);
+        // A project among them is opened instead, with its own timeline.
+        if paths
+            .iter()
+            .any(|path| path.extension().is_some_and(|e| e == project::EXTENSION))
+        {
             return;
-        };
-        self.import(ctx, &paths);
+        }
         let added: Vec<MediaId> = self
             .media
             .iter()
@@ -3508,6 +3543,7 @@ impl Editor {
             || self.screen_bar.as_ref().is_some_and(screen_recording::ScreenBar::is_recording)
             || self.camera_bar.as_ref().is_some_and(camera_recording::CameraBar::is_recording)
             || !self.cut_short.is_empty()
+            || self.recording_problem.is_some()
             // Letters typed into a name are not commands.
             || ctx.egui_wants_keyboard_input();
         if blocked {
@@ -3664,6 +3700,15 @@ impl Editor {
         self.gpu_at_start = self.settings.gpu;
     }
 
+    /// Runs before `show`, and on its own while the window is minimised or covered, when closing
+    /// it from the taskbar still has to ask about unsaved work.
+    pub fn logic(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.handle_close_request(ctx);
+        }
+        self.check_recordings(ctx);
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if std::mem::take(&mut self.add_audio_requested) {
@@ -3682,9 +3727,6 @@ impl Editor {
         // The background shows through the gaps between the panels.
         ui.painter().rect_filled(ui.max_rect(), 0.0, palette.bg_app);
 
-        if ctx.input(|input| input.viewport().close_requested()) {
-            self.handle_close_request(&ctx);
-        }
         self.sync_titles();
         self.settle_selected_join();
         self.poll_background(&ctx);
@@ -3726,6 +3768,7 @@ impl Editor {
         self.screen_bar_dialog(&ctx, palette);
         self.camera_bar_dialog(&ctx, palette);
         self.cut_short_dialog(&ctx, palette);
+        self.recording_problem_dialog(&ctx, palette);
         self.unsaved_changes_dialog(&ctx, palette);
         drop_overlay(&ctx, palette);
         window_edges(&ctx);
@@ -7448,7 +7491,10 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| editor.show(ui));
+        let mut output = ctx.run_ui(input, |ui| {
+            editor.logic(ui.ctx());
+            editor.show(ui);
+        });
         let mut textures = std::mem::take(&mut output.textures_delta);
         KEPT_TEXTURES.with_borrow_mut(|kept| match kept {
             Some(kept) => kept.push(textures),
@@ -14131,6 +14177,79 @@ mod tests {
         assert!(editor.project.tracks.is_empty());
     }
 
+    /// Dropped on the window while a title's box has the keyboard, or a control is held.
+    #[test]
+    fn a_change_under_way_stays_out_of_the_next_projects_undo() {
+        let ctx = context();
+        let next = project_folder("change-under-way-next").join("b.bareclip");
+        assert!(stacked_project(&ctx).save_to(&next));
+        let typing: fn(&mut Editor, ClipId) = |editor, id| {
+            let media = editor.project.tracks.clip(id).expect("it is there").media;
+            editor.change_title(media, |title| title.text = "Half".to_owned());
+        };
+        let holding: fn(&mut Editor, ClipId) = |editor, id| {
+            let placement = Placement {
+                opacity: 500_000,
+                ..Placement::default()
+            };
+            let events = stage::StageEvents {
+                place: Some((id, placement)),
+                ..Default::default()
+            };
+            editor.apply_stage_events(events, true);
+        };
+
+        for change in [typing, holding] {
+            let mut editor = with_videos(&ctx, &[second_clip()]);
+            let title = with_a_title(&ctx, &mut editor, TitleStyle::Plain);
+            assert!(editor.save_to(&project_folder("change-under-way").join("a.bareclip")));
+            editor.settings.auto_save = true;
+            change(&mut editor, title);
+            assert!(editor.title_before.is_some() || editor.stage_before.is_some());
+
+            editor.import(&ctx, std::slice::from_ref(&next));
+            settle(&ctx, &mut editor);
+            run_frame(&ctx, &mut editor, vec![]);
+            assert_eq!(editor.project_path.as_ref(), Some(&next));
+            let opened = editor.current_file();
+            run_frame(&ctx, &mut editor, key_event(Key::Z, Modifiers::COMMAND));
+
+            assert!(!editor.history.can_redo(), "there was nothing to undo");
+            assert_eq!(editor.current_file(), opened);
+        }
+    }
+
+    #[test]
+    fn a_clip_copied_in_one_project_cant_be_pasted_without_its_video_in_the_next() {
+        let ctx = context();
+        let mut editor = with_videos(&ctx, &[test_clip()]);
+        editor.copy_clip(editor.selected.expect("it is selected"));
+
+        editor.start_new_project();
+        run_frame(&ctx, &mut editor, key_event(Key::V, Modifiers::COMMAND));
+
+        assert!(editor.project.tracks.is_empty());
+        assert!(!editor.history.can_undo());
+    }
+
+    #[test]
+    fn a_title_copied_in_one_project_can_be_pasted_in_the_next() {
+        let ctx = context();
+        let mut editor = Editor::new(&ctx, false);
+        run_frame(&ctx, &mut editor, vec![]);
+        let title = with_a_title(&ctx, &mut editor, TitleStyle::Plain);
+        editor.copy_clip(title);
+
+        editor.start_new_project();
+        run_frame(&ctx, &mut editor, key_event(Key::V, Modifiers::COMMAND));
+
+        let pasted = editor.selected.expect("the copy is selected");
+        assert_eq!(
+            title_of_clip(&editor, pasted).text,
+            TitleStyle::Plain.name()
+        );
+    }
+
     #[test]
     fn save_in_the_dialog_saves_and_then_carries_on() {
         let ctx = context();
@@ -14244,6 +14363,33 @@ mod tests {
 
         assert_eq!(other.project_path, Some(path));
         assert_eq!(arrangement(&other), arrangement(&editor));
+    }
+
+    #[test]
+    fn a_project_picked_in_add_audio_opens_as_it_was_saved() {
+        let ctx = context();
+        let mut saved = stacked_project(&ctx);
+        let path = project_folder("add-audio").join("a.bareclip");
+        assert!(saved.save_to(&path));
+        let mut editor = in_panel_only(&ctx, &[]);
+
+        editor.add_audio(&ctx, std::slice::from_ref(&path));
+        settle(&ctx, &mut editor);
+
+        assert_eq!(editor.project_path, Some(path));
+        assert_eq!(arrangement(&editor), arrangement(&saved));
+        assert!(!editor.history.can_undo());
+    }
+
+    #[test]
+    fn sound_picked_in_add_audio_goes_on_the_timeline() {
+        let ctx = context();
+        let mut editor = with_videos(&ctx, &[test_clip()]);
+
+        editor.add_audio(&ctx, &[song_file().to_path_buf()]);
+
+        let song = editor.media.last().expect("it is in My media").id;
+        assert_eq!(editor.project.tracks.clips_using(song), 1);
     }
 
     /// Retries a change to a video until whatever last had it open has let go of it.
@@ -22003,8 +22149,19 @@ mod tests {
         camera.shoot(&ctx, &mut editor, vec![], "library-10-rating-stars");
     }
 
+    thread_local! {
+        /// The made-up microphones and PC sound opened by this test's thread, newest last, each
+        /// with whether it is unplugged.
+        static SOUNDS_OPENED: std::cell::RefCell<Vec<(Arc<bareclip_audio::Listening>, Arc<AtomicBool>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// Stands in for a microphone: a quiet tone, arriving in real time, until the bar lets go.
     fn made_up_microphone(_name: Option<&str>) -> Result<recording::MicSource, String> {
+        Ok(made_up_sound(bareclip_audio::Listening::microphone()))
+    }
+
+    fn made_up_sound(listening: bareclip_audio::Listening) -> recording::MicSource {
         struct StopFeeding(Arc<AtomicBool>);
         impl Drop for StopFeeding {
             fn drop(&mut self) {
@@ -22015,11 +22172,14 @@ mod tests {
         let (mut producer, queue) = rtrb::RingBuffer::new(RATE as usize * 8);
         let level = Arc::new(bareclip_audio::Level::default());
         let stop = Arc::new(AtomicBool::new(false));
-        let (feeding, heard) = (stop.clone(), level.clone());
+        let listening = Arc::new(listening);
+        SOUNDS_OPENED.with_borrow_mut(|opened| opened.push((listening.clone(), stop.clone())));
+        let (feeding, heard, told) = (stop.clone(), level.clone(), listening.clone());
         thread::spawn(move || {
             let mut frame = 0_u64;
             let started = Instant::now();
             while !feeding.load(Ordering::Acquire) {
+                told.heard();
                 let due = (started.elapsed().as_secs_f64() * f64::from(RATE)) as u64;
                 let mut block = Vec::new();
                 while frame < due {
@@ -22034,12 +22194,35 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
         });
-        Ok(recording::MicSource {
+        recording::MicSource {
             queue: Some(queue),
             rate: RATE,
             level,
+            listening: Some(listening),
             _keep: Box::new(StopFeeding(stop)),
-        })
+        }
+    }
+
+    /// Unplugs a made-up microphone or PC sound, by when it was opened, and waits for it to count
+    /// as lost.
+    fn unplug_sound(index: usize) {
+        let (listening, stop) = SOUNDS_OPENED.with_borrow(|opened| opened[index].clone());
+        stop.store(true, Ordering::Release);
+        listening.failed();
+        let started = Instant::now();
+        while !listening.is_lost() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never lost");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether it says a recording ended early, and why, with this in the reasons.
+    fn says_it_was_cut_short(ctx: &egui::Context, editor: &mut Editor, reason: &str) -> bool {
+        shows_text(ctx, editor, "The recording was cut short")
+            && editor
+                .recording_problem
+                .as_ref()
+                .is_some_and(|problems| problems.iter().any(|problem| problem.contains(reason)))
     }
 
     thread_local! {
@@ -22508,6 +22691,307 @@ mod tests {
         );
     }
 
+    /// A saved project with a voice-over under way in it, and the project's file.
+    fn recording_in_a_saved_project(ctx: &egui::Context, name: &str) -> (Editor, PathBuf) {
+        let (mut editor, _folder) = ready_to_record(ctx, name);
+        let path = project_folder(name).join("a.bareclip");
+        assert!(editor.save_to(&path));
+        open_record_bar_by_hand(ctx, &mut editor);
+        click_named(ctx, &mut editor, "Start recording");
+        run_for(ctx, &mut editor, 0.6);
+        assert!(editor.record_bar.is_some());
+        (editor, path)
+    }
+
+    /// How many recordings a project's file has on its timeline.
+    fn recordings_in(path: &Path) -> usize {
+        let file = ProjectFile::read(path).expect("the file can be read");
+        file.audio_tracks
+            .iter()
+            .flatten()
+            .filter(|clip| {
+                file.media
+                    .iter()
+                    .any(|media| media.id == clip.media && media.recorded)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_new_project_while_recording_asks_about_the_recording_in_the_old_one() {
+        let ctx = context();
+        for (name, line, reason) in [
+            ("record-new", "New project", LeaveFor::NewProject),
+            ("record-open", "Open project", LeaveFor::OpenPicked),
+        ] {
+            let (mut editor, path) = recording_in_a_saved_project(&ctx, name);
+
+            click_named(&ctx, &mut editor, "Project menu");
+            click_menu_item(&ctx, &mut editor, line);
+
+            assert!(editor.record_bar.is_none(), "{line}: it is finished");
+            assert_eq!(editor.leave_for, Some(reason));
+            assert!(editor.save_to(&path));
+            assert_eq!(recordings_in(&path), 1, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_project_dropped_while_recording_opens_once_the_recording_is_in_the_old_one() {
+        let ctx = context();
+        let next = project_folder("record-drop-next").join("b.bareclip");
+        let mut other = stacked_project(&ctx);
+        assert!(other.save_to(&next));
+        let (mut editor, path) = recording_in_a_saved_project(&ctx, "record-drop");
+        editor.settings.auto_save = true;
+
+        editor.import(&ctx, std::slice::from_ref(&next));
+        settle(&ctx, &mut editor);
+        run_for(&ctx, &mut editor, 0.3);
+
+        assert_eq!(recordings_in(&path), 1);
+        assert!(editor.record_bar.is_none());
+        assert_eq!(editor.project_path, Some(next));
+        assert_eq!(arrangement(&editor), arrangement(&other));
+    }
+
+    #[test]
+    fn a_project_handed_over_while_recording_waits_for_the_recording() {
+        let ctx = context();
+        let next = project_folder("record-handed-next").join("b.bareclip");
+        assert!(stacked_project(&ctx).save_to(&next));
+        let (mut editor, path) = recording_in_a_saved_project(&ctx, "record-handed");
+
+        editor.edit_files(std::slice::from_ref(&next));
+        run_for(&ctx, &mut editor, 0.3);
+        assert!(editor.record_bar.is_some(), "it goes on");
+        assert_eq!(editor.project_path.as_ref(), Some(&path));
+
+        click_named(&ctx, &mut editor, "Stop");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert_eq!(editor.leave_for, Some(LeaveFor::Open(next)));
+        assert!(editor.save_to(&path));
+        assert_eq!(recordings_in(&path), 1);
+    }
+
+    /// Nothing may be recording while the project waits to be replaced, because a recording that
+    /// breaks then would go into it after the question about saving it.
+    #[test]
+    fn a_microphone_lost_while_a_project_waits_for_its_videos_loses_no_recording() {
+        let ctx = context();
+        let (next, video) = project_with_movable_video(&ctx, "record-missing-next");
+        once_free(|| std::fs::remove_file(&video));
+        let (mut editor, path) = recording_in_a_saved_project(&ctx, "record-missing");
+
+        editor.import(&ctx, std::slice::from_ref(&next));
+        assert_eq!(editor.leave_for, Some(LeaveFor::Open(next.clone())));
+        let_dialog_open(&ctx, &mut editor);
+        click_rightmost_named(&ctx, &mut editor, "Save");
+        assert!(editor.missing_videos.is_some());
+        unplug_sound(0);
+        run_frame(&ctx, &mut editor, vec![]);
+        let_dialog_open(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Open without them");
+
+        assert_eq!(editor.project_path, Some(next));
+        assert_eq!(recordings_in(&path), 1);
+    }
+
+    #[test]
+    fn nothing_can_start_recording_while_a_project_waits_for_its_videos() {
+        let ctx = context();
+        let (next, video) = project_with_movable_video(&ctx, "record-blocked-next");
+        once_free(|| std::fs::remove_file(&video));
+        let (mut editor, _folder) = ready_to_record(&ctx, "record-blocked");
+        assert!(editor.save_to(&project_folder("record-blocked").join("a.bareclip")));
+        open_record_bar_by_hand(&ctx, &mut editor);
+        let start = named_rect(&ctx, &mut editor, "Start recording");
+
+        editor.import(&ctx, std::slice::from_ref(&next));
+        assert!(editor.missing_videos.is_some());
+        let_dialog_open(&ctx, &mut editor);
+        click(&ctx, &mut editor, start.center());
+
+        let bar = editor.record_bar.as_ref().expect("the bar stays open");
+        assert!(!bar.is_recording());
+    }
+
+    #[test]
+    fn nothing_can_start_recording_while_lost_work_is_offered() {
+        let ctx = context();
+        let folder = project_folder("record-offer");
+        let mut first = with_storage(&ctx, &folder);
+        first.import(&ctx, &[test_clip().to_path_buf()]);
+        settle(&ctx, &mut first);
+        autosave_now(&ctx, &mut first);
+        crash(first);
+
+        let mut second = with_storage(&ctx, &folder);
+        second.open_microphone = made_up_microphone;
+        second.list_microphones = made_up_microphones;
+        let_dialog_open(&ctx, &mut second);
+        assert_eq!(second.recovery_offers.len(), 1);
+        let panel = second.left_panel;
+        click_named(&ctx, &mut second, "Record");
+
+        assert_eq!(second.left_panel, panel);
+        assert!(second.record_bar.is_none());
+    }
+
+    /// Makes a file being recorded refuse every write, as a full disk does, until its recording
+    /// ends.
+    fn break_file(file: &Path, ended: impl Fn() -> bool) {
+        let lock = std::fs::File::open(file).expect("it can be opened");
+        lock.lock().expect("it can be locked");
+        let started = Instant::now();
+        while !ended() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never ended");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_microphone_recording_that_breaks_stops_at_once_and_keeps_what_it_has() {
+        let ctx = context();
+        let (mut editor, folder) = ready_to_record(&ctx, "breaks");
+        open_record_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 2.5);
+        assert!(editor.record_bar.is_some());
+        let file = recorded_files(&folder).pop().expect("a file");
+        let bar = &editor.record_bar;
+        break_file(&file, || {
+            bar.as_ref().is_some_and(recording::RecordBar::has_ended)
+        });
+        run_frame(&ctx, &mut editor, vec![]);
+
+        assert!(editor.record_bar.is_none(), "it stopped by itself");
+        assert!(says_it_was_cut_short(&ctx, &mut editor, "Microphone "));
+        let id = editor.selected.expect("what was recorded is selected");
+        let clip = editor.project.tracks.clip(id).expect("on the timeline");
+        assert!(clip.duration().as_seconds() > 1.0, "{clip:?}");
+
+        // Only its button closes it.
+        run_frame(&ctx, &mut editor, press(Key::Escape));
+        click(&ctx, &mut editor, pos2(4.0, 400.0));
+        assert!(says_it_was_cut_short(&ctx, &mut editor, "Microphone "));
+        let_dialog_open(&ctx, &mut editor);
+        click_rightmost_named(&ctx, &mut editor, "Close");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.recording_problem.is_none());
+    }
+
+    #[test]
+    fn a_recording_that_breaks_while_the_window_is_minimised_stops_and_says_so_on_return() {
+        let ctx = context();
+        let (mut editor, folder) = ready_to_record(&ctx, "breaks-minimised");
+        open_record_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 2.5);
+        // Minimised, only the check runs, and it asks to be run again.
+        let wakes = Arc::new(AtomicU32::new(0));
+        let counted = wakes.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay <= Duration::from_millis(250) {
+                counted.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            editor.check_recordings(ctx);
+        });
+        assert!(editor.record_bar.is_some());
+        assert!(wakes.load(Ordering::Acquire) > 0, "it is looked at again");
+
+        let file = recorded_files(&folder).pop().expect("a file");
+        let bar = &editor.record_bar;
+        break_file(&file, || {
+            bar.as_ref().is_some_and(recording::RecordBar::has_ended)
+        });
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            editor.check_recordings(ctx);
+        });
+        assert!(editor.record_bar.is_none(), "stopped without being shown");
+        assert!(editor.selected.is_some(), "and kept");
+        assert!(
+            output.viewport_commands[&egui::ViewportId::ROOT].contains(
+                &egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical)
+            ),
+            "the taskbar button flashes"
+        );
+        // Closed from the taskbar before it's opened again, it asks about the new clip.
+        let mut input = egui::RawInput::default();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                minimized: Some(true),
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let output = ctx.run_logic(&input, |ctx| editor.logic(ctx));
+        assert!(
+            output.viewport_commands[&egui::ViewportId::ROOT]
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert_eq!(editor.leave_for, Some(LeaveFor::CloseWindow));
+        editor.leave_for = None;
+        run_for(&ctx, &mut editor, 0.3);
+        assert!(says_it_was_cut_short(&ctx, &mut editor, "Microphone "));
+    }
+
+    #[test]
+    fn a_failure_found_while_closing_keeps_the_window_open_until_it_is_read() {
+        let ctx = context();
+        let (mut editor, folder) = ready_to_record(&ctx, "breaks-closing");
+        let project = project_folder("breaks-closing").join("saved.bareclip");
+        assert!(editor.save_to(&project));
+        open_record_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 2.0);
+        let file = recorded_files(&folder).pop().expect("a file");
+        let bar = &editor.record_bar;
+        break_file(&file, || {
+            bar.as_ref().is_some_and(recording::RecordBar::has_ended)
+        });
+        std::fs::write(&file, "nothing a player can open").expect("it can be written");
+        let stays_open = |editor: &mut Editor| {
+            ctx.run_logic(&egui::RawInput::default(), |ctx| {
+                editor.handle_close_request(ctx);
+            })
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|asked| asked.contains(&egui::ViewportCommand::CancelClose))
+        };
+
+        assert!(stays_open(&mut editor));
+        assert!(editor.leave_for.is_none(), "there is nothing to save");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(says_it_was_cut_short(&ctx, &mut editor, "Microphone "));
+        assert!(!stays_open(&mut editor), "closing again closes it");
+    }
+
+    #[test]
+    fn a_voice_over_whose_microphone_is_unplugged_stops_and_keeps_what_it_heard() {
+        let ctx = context();
+        let (mut editor, _folder) = ready_to_record(&ctx, "unplugged");
+        open_record_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 1.0);
+        unplug_sound(0);
+        run_frame(&ctx, &mut editor, vec![]);
+
+        assert!(editor.record_bar.is_none(), "it stopped by itself");
+        assert!(says_it_was_cut_short(
+            &ctx,
+            &mut editor,
+            text::VOICE_OVER_LOST
+        ));
+        let id = editor.selected.expect("what was recorded is selected");
+        let clip = editor.project.tracks.clip(id).expect("on the timeline");
+        let seconds = clip.duration().as_seconds();
+        assert!(seconds > 0.6 && seconds < 2.0, "{seconds}");
+    }
+
     #[test]
     fn a_recording_cut_short_is_offered_and_added() {
         let ctx = context();
@@ -22611,7 +23095,26 @@ mod tests {
         click_named(&ctx, &mut editor, "Show only Pause and Stop");
         run_for(&ctx, &mut editor, 0.3);
         camera.shoot(&ctx, &mut editor, vec![], "record-10-screen-folded");
+        // The PC's sound is opened before the microphone.
+        unplug_sound(SOUNDS_OPENED.with_borrow(Vec::len) - 2);
+        run_for(&ctx, &mut editor, 0.3);
+        camera.shoot(&ctx, &mut editor, vec![], "record-10b-sound-lost-folded");
+        click_named(&ctx, &mut editor, "Show all controls");
+        run_for(&ctx, &mut editor, 0.3);
+        camera.shoot(&ctx, &mut editor, vec![], "record-10c-sound-lost");
         click_named(&ctx, &mut editor, "Stop");
+        run_for(&ctx, &mut editor, 0.3);
+        editor.tell_recording_problems(
+            &ctx,
+            vec![
+                "Screen 2026-11-11 14-05-32.mp4 stopped early. FFmpeg reported an error: No space left on device"
+                    .to_owned(),
+            ],
+            true,
+        );
+        let_dialog_open(&ctx, &mut editor);
+        camera.shoot(&ctx, &mut editor, vec![], "record-10d-cut-short");
+        editor.recording_problem = None;
         run_for(&ctx, &mut editor, 0.3);
         editor.open_camera = made_up_camera;
         editor.list_cameras = made_up_cameras;
@@ -22770,7 +23273,7 @@ mod tests {
     }
 
     fn made_up_pc_sound() -> Result<recording::MicSource, String> {
-        made_up_microphone(None)
+        Ok(made_up_sound(bareclip_audio::Listening::pc_sound()))
     }
 
     /// Stands in for one program's sound, as `made_up_pc_sound` does for all of it.
@@ -23729,12 +24232,18 @@ mod tests {
 
     /// Whether a frame draws this text anywhere.
     fn shows_text(ctx: &egui::Context, editor: &mut Editor, wanted: &str) -> bool {
+        count_text(ctx, editor, wanted) > 0
+    }
+
+    /// How many times a frame draws this text.
+    fn count_text(ctx: &egui::Context, editor: &mut Editor, wanted: &str) -> usize {
         let output = run_frame(ctx, editor, vec![]);
         let everything =
             egui::Rect::from_min_size(pos2(-10_000.0, -10_000.0), vec2(20_000.0, 20_000.0));
         text_in(&output, everything)
             .iter()
-            .any(|text| text == wanted)
+            .filter(|text| *text == wanted)
+            .count()
     }
 
     fn sound_track_names(path: &Path) -> Vec<Option<String>> {
@@ -23986,6 +24495,45 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_goes_on_recording_when_its_microphone_is_lost() {
+        let ctx = context();
+        let (mut editor, folder) = ready_to_record_the_camera(&ctx, "camera-sound-lost");
+        open_camera_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 0.5);
+        unplug_sound(0);
+        assert!(shows_text(&ctx, &mut editor, text::MICROPHONE_LOST));
+        assert!(editor.camera_bar.is_some());
+        click_named(&ctx, &mut editor, "Stop");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.selected.is_some());
+        let file = recorded_files(&folder).pop().expect("a file");
+        assert!(seconds_of(&file) > 2.0, "it went on");
+    }
+
+    #[test]
+    fn a_camera_recording_that_breaks_stops_at_once_and_keeps_what_it_has() {
+        let ctx = context();
+        let (mut editor, folder) = ready_to_record_the_camera(&ctx, "camera-breaks");
+        open_camera_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 2.5);
+        let file = recorded_files(&folder).pop().expect("a file");
+        let bar = &editor.camera_bar;
+        break_file(&file, || {
+            bar.as_ref()
+                .is_some_and(camera_recording::CameraBar::has_ended)
+        });
+        run_frame(&ctx, &mut editor, vec![]);
+
+        assert!(editor.camera_bar.is_none(), "it stopped by itself");
+        assert!(says_it_was_cut_short(&ctx, &mut editor, "Camera "));
+        let id = editor.selected.expect("what was recorded is selected");
+        let clip = editor.project.tracks.clip(id).expect("on the timeline");
+        assert!(clip.duration().as_seconds() > 0.5, "{clip:?}");
+    }
+
+    #[test]
     fn escape_closes_the_camera_bar_only_before_recording() {
         let ctx = context();
         let (mut editor, folder) = ready_to_record_the_camera(&ctx, "camera-escape");
@@ -24226,6 +24774,177 @@ mod tests {
         let screen = file_of_kind(&folder, "Screen ").expect("the screen");
         assert!((seconds_of(&microphone) - seconds_of(&screen)).abs() < 0.15);
         assert!(clip_of_kind(&editor, "Microphone ").is_some());
+    }
+
+    /// Breaks one of the files of a screen recording under way, and waits for it to end.
+    fn break_screen_file(editor: &Editor, folder: &Path, kind: &str) -> PathBuf {
+        let file = file_of_kind(folder, kind).expect("it is being recorded");
+        break_file(&file, || {
+            editor
+                .screen_bar
+                .as_ref()
+                .is_some_and(screen_recording::ScreenBar::has_ended)
+        });
+        file
+    }
+
+    #[test]
+    fn a_screen_recording_that_breaks_stops_at_once_even_with_its_overlay_folded() {
+        let ctx = context();
+        let (mut editor, folder) = ready_to_record_the_screen(&ctx, "screen-breaks");
+        open_screen_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 2.0);
+        click_named(&ctx, &mut editor, "Show only Pause and Stop");
+        run_for(&ctx, &mut editor, 0.5);
+        break_screen_file(&editor, &folder, "Screen ");
+        run_frame(&ctx, &mut editor, vec![]);
+
+        assert!(editor.screen_bar.is_none(), "it stopped by itself");
+        assert!(says_it_was_cut_short(&ctx, &mut editor, "Screen "));
+        let (clip, row) = clip_of_kind(&editor, "Screen ").expect("on the timeline");
+        assert_eq!(row, 0);
+        assert!(clip.duration().as_seconds() > 0.5, "{clip:?}");
+    }
+
+    #[test]
+    fn when_one_file_of_a_screen_and_camera_recording_breaks_all_three_still_land() {
+        for broken in ["Screen ", "Camera ", "Microphone "] {
+            let ctx = context();
+            let (mut editor, folder) =
+                ready_to_record_the_screen_and_camera(&ctx, &format!("breaks-{}", broken.trim()));
+            open_screen_and_camera_bar_by_hand(&ctx, &mut editor);
+            click_named(&ctx, &mut editor, "Start recording");
+            run_for(&ctx, &mut editor, 2.5);
+            break_screen_file(&editor, &folder, broken);
+            run_frame(&ctx, &mut editor, vec![]);
+
+            assert!(editor.screen_bar.is_none(), "{broken}stopped by itself");
+            assert!(says_it_was_cut_short(&ctx, &mut editor, broken));
+            let problems = editor.recording_problem.as_ref().expect("it says why");
+            assert_eq!(problems.len(), 2, "only one is named: {problems:?}");
+            for kind in ["Screen ", "Camera ", "Microphone "] {
+                let (clip, _) = clip_of_kind(&editor, kind)
+                    .unwrap_or_else(|| panic!("{kind}is missing when {broken}breaks"));
+                assert!(clip.duration().as_seconds() > 0.5, "{kind}{clip:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn when_one_file_of_a_screen_and_camera_recording_is_unusable_the_others_still_land() {
+        for broken in ["Screen ", "Camera ", "Microphone "] {
+            let ctx = context();
+            let (mut editor, folder) =
+                ready_to_record_the_screen_and_camera(&ctx, &format!("unusable-{}", broken.trim()));
+            let app_folder = folder.join("app");
+            editor.app_folder = Some(app_folder.clone());
+            open_screen_and_camera_bar_by_hand(&ctx, &mut editor);
+            click_named(&ctx, &mut editor, "Start recording");
+            run_for(&ctx, &mut editor, 2.0);
+            let file = break_screen_file(&editor, &folder, broken);
+            std::fs::write(&file, "nothing a player can open").expect("it can be written");
+            let tracks_before = editor.project.tracks.clone();
+            editor.stop_screen_recording(&ctx);
+            run_frame(&ctx, &mut editor, vec![]);
+
+            assert!(says_it_was_cut_short(&ctx, &mut editor, broken));
+            assert!(says_it_was_cut_short(&ctx, &mut editor, "can't be opened"));
+            assert!(says_it_was_cut_short(&ctx, &mut editor, "offered again"));
+            let offered: Vec<_> = storage::cut_short_recordings(&app_folder)
+                .into_iter()
+                .map(|cut_short| cut_short.file)
+                .collect();
+            assert_eq!(offered, [file], "offered again on the next start");
+            for kind in ["Screen ", "Camera ", "Microphone "] {
+                assert_eq!(
+                    clip_of_kind(&editor, kind).is_some(),
+                    kind != broken,
+                    "{kind}when {broken}is unusable"
+                );
+            }
+            let (camera, _) = match clip_of_kind(&editor, "Camera ") {
+                Some(found) => found,
+                None => continue,
+            };
+            assert_eq!(
+                camera.placement == Placement::default(),
+                broken == "Screen ",
+                "it fills the picture only without a screen under it"
+            );
+            editor.undo();
+            assert_eq!(editor.project.tracks, tracks_before, "one step");
+        }
+    }
+
+    #[test]
+    fn a_camera_lost_beside_the_screen_is_said_while_both_go_on_recording() {
+        let ctx = context();
+        let (mut editor, folder) =
+            ready_to_record_the_screen_and_camera(&ctx, "screen-camera-lost");
+        editor.list_cameras = failing_cameras;
+        open_screen_and_camera_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 0.5);
+        click_named(&ctx, &mut editor, "Show only Pause and Stop");
+        run_for(&ctx, &mut editor, 1.0);
+        assert_eq!(
+            count_text(&ctx, &mut editor, "Camera lost"),
+            2,
+            "in the bar and in the folded overlay"
+        );
+        assert!(editor.notice.is_some(), "and in the main window");
+        // Beside a lost sound, both are said.
+        unplug_sound(0);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert_eq!(count_text(&ctx, &mut editor, "Camera lost"), 2);
+        assert_eq!(count_text(&ctx, &mut editor, text::PC_SOUND_LOST), 2);
+
+        click_named(&ctx, &mut editor, "Stop");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.recording_problem.is_none());
+        assert_eq!(recorded_files(&folder).len(), 3);
+        assert!(clip_of_kind(&editor, "Camera ").is_some());
+    }
+
+    #[test]
+    fn lost_sound_is_said_while_the_screen_goes_on_recording() {
+        let ctx = context();
+        let (mut editor, folder) = ready_to_record_the_screen(&ctx, "screen-sound-lost");
+        editor.settings.screen_microphone = true;
+        open_screen_bar_by_hand(&ctx, &mut editor);
+        click_named(&ctx, &mut editor, "Start recording");
+        run_for(&ctx, &mut editor, 0.5);
+        click_named(&ctx, &mut editor, "Show only Pause and Stop");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.notice.is_none(), "{:?}", editor.notice);
+
+        // The PC's sound is opened first, and the microphone after it.
+        unplug_sound(0);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert_eq!(
+            count_text(&ctx, &mut editor, text::PC_SOUND_LOST),
+            2,
+            "in the bar and in the folded overlay"
+        );
+        assert_eq!(
+            editor.notice.as_deref(),
+            Some(text::lost_note(text::PC_SOUND_LOST))
+        );
+        unplug_sound(1);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert_eq!(count_text(&ctx, &mut editor, text::ALL_SOUND_LOST), 2);
+        // Switched off, the microphone isn't missed.
+        editor.recording_key_pressed(&ctx, hotkeys::RecordingKey::Microphone);
+        run_frame(&ctx, &mut editor, vec![]);
+        assert_eq!(count_text(&ctx, &mut editor, text::PC_SOUND_LOST), 2);
+
+        click_named(&ctx, &mut editor, "Stop");
+        run_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.recording_problem.is_none());
+        assert!(editor.notice.is_some(), "still there to read afterwards");
+        let file = file_of_kind(&folder, "Screen ").expect("the screen's file");
+        assert!(seconds_of(&file) > 4.0, "it went on");
     }
 
     #[test]

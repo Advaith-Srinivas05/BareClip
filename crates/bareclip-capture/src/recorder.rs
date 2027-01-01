@@ -272,6 +272,12 @@ impl ScreenRecording {
         self.control.frames.load(Ordering::Acquire) as f64 / f64::from(self.frame_rate)
     }
 
+    /// Whether it ended by itself, as when the disk fills up. `stop` says why, and what was
+    /// recorded until then is in the file.
+    pub fn has_ended(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
     /// Writes what is still waiting and finishes the file.
     pub fn stop(mut self) -> Result<ScreenReport, MediaError> {
         self.finish()
@@ -281,7 +287,9 @@ impl ScreenRecording {
         self.control.stop.store(true, Ordering::Release);
         match self.worker.take().map(JoinHandle::join) {
             Some(Ok(result)) => result,
-            _ => Err(MediaError::Cancelled),
+            _ => Err(MediaError::Render(
+                "The recording stopped unexpectedly.".to_owned(),
+            )),
         }
     }
 }
@@ -537,6 +545,64 @@ mod tests {
                 "a sound track runs {seconds} s against {picture_seconds} s of picture"
             );
         }
+    }
+
+    #[test]
+    fn a_recording_whose_file_cant_be_written_any_more_says_it_has_ended_and_keeps_the_rest() {
+        let path = folder("ended").join("screen.mp4");
+        let latest = Arc::new(Mutex::new(None));
+        show(&latest, (160, 90), [0, 0, 255]);
+        let recording = ScreenRecording::start(
+            &path,
+            Box::new(MadeUp {
+                latest,
+                size: (160, 90),
+            }),
+            Vec::new(),
+            ScreenSettings::default(),
+        )
+        .expect("it starts");
+        thread::sleep(Duration::from_millis(3000));
+        assert!(!recording.has_ended());
+
+        // Locked by someone else, the file refuses every write, as a full disk does.
+        let lock = std::fs::File::open(&path).expect("it can be opened");
+        lock.lock().expect("it can be locked");
+        let started = Instant::now();
+        while !recording.has_ended() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never ended");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(lock);
+        recording.stop().expect_err("it says why");
+        let info = bareclip_media::probe(&path).expect("it can be read");
+        assert!(info.duration.as_seconds() > 1.0, "{:?}", info.duration);
+    }
+
+    #[test]
+    fn a_picture_source_that_goes_wrong_ends_the_recording() {
+        let path = folder("bad-picture").join("screen.mp4");
+        let latest = Arc::new(Mutex::new(None));
+        show(&latest, (160, 90), [0, 0, 255]);
+        let recording = ScreenRecording::start(
+            &path,
+            Box::new(MadeUp {
+                latest: latest.clone(),
+                size: (160, 90),
+            }),
+            Vec::new(),
+            ScreenSettings::default(),
+        )
+        .expect("it starts");
+        thread::sleep(Duration::from_millis(300));
+        assert!(!recording.has_ended());
+        show(&latest, (0, 0), [0, 0, 255]);
+        let started = Instant::now();
+        while !recording.has_ended() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never ended");
+            thread::sleep(Duration::from_millis(20));
+        }
+        recording.stop().expect_err("it says why");
     }
 
     /// How many pictures a file has, how long its picture runs, and how long each sound track
