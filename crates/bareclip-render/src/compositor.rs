@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     fmt,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use bareclip_core::picture::{ColorFormat, Yuv420};
@@ -388,6 +388,9 @@ fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer
 }
 
 /// A pipeline drawing one four-cornered strip to a target of this format.
+/// They are made one at a time. wgpu keeps the shaders Windows compiled and hands them to every
+/// thread, but Windows loses count of who still uses one when two threads take or leave it at once,
+/// and would free it too early.
 fn strip_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -401,6 +404,8 @@ fn strip_pipeline(
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment),
         layout: Some(&pipeline_layout),
@@ -1673,6 +1678,35 @@ mod tests {
             }
             Err(error) => panic!("{error}"),
         }
+    }
+
+    #[test]
+    fn pipelines_can_be_made_on_many_threads_at_once() {
+        let Ok(Gpu { device, .. }) = gpu() else {
+            eprintln!("skipped, because there is no GPU here");
+            return;
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                binding(0, wgpu::ShaderStages::FRAGMENT, TEXTURE_BINDING),
+                binding(1, wgpu::ShaderStages::FRAGMENT, SAMPLER_BINDING),
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("output.wgsl"))),
+        });
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        let entry = ("vertex_main", "display_main");
+                        strip_pipeline(&device, &layout, &shader, entry, DISPLAY_FORMAT, None);
+                    }
+                });
+            }
+        });
     }
 
     fn at(picture: &Yuv420, x: usize, y: usize) -> (i32, i32, i32) {
