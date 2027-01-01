@@ -1686,7 +1686,7 @@ mod tests {
             };
             tracks.set_look(first, look);
             let file = ProjectFile::capture("test", Vec::new(), &tracks);
-            let text = file.to_text();
+            let text = file.to_text().expect("it can be written");
             let read = ProjectFile::from_text(&text).expect("it reads");
             let back = Tracks::restore(&read.tracks, |id| Some(MediaId(id)));
             let clip = back.tracks()[0].clips()[0];

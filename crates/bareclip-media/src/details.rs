@@ -11,7 +11,7 @@ use std::{
 use bareclip_core::time::{Ticks, TimeBase};
 use ffmpeg_next::{self as ffmpeg, Packet, codec, encoder, ffi, format, media::Type};
 
-use crate::error::MediaError;
+use crate::{error::MediaError, tags};
 
 mod boxes;
 
@@ -99,7 +99,7 @@ fn rate_of(rational: ffmpeg::Rational) -> f64 {
 pub fn read_details(path: &Path) -> Result<MediaDetails, MediaError> {
     crate::init()?;
     let size_bytes = std::fs::metadata(path)?.len();
-    let input = format::input(path)?;
+    let input = crate::open::input(path)?;
     let container = input.format().description().to_owned();
     let duration = Ticks::from_pts(
         input.duration().max(0),
@@ -185,24 +185,19 @@ pub fn read_details(path: &Path) -> Result<MediaDetails, MediaError> {
                     layout,
                     sample_rate: raw.sample_rate.max(0) as u32,
                     bit_rate: stream_bit_rate,
-                    name: metadata
-                        .get("title")
-                        .or_else(|| metadata.get("name"))
-                        .map(str::to_owned),
-                    language: metadata
-                        .get("language")
-                        .filter(|language| *language != "und")
-                        .map(str::to_owned),
+                    name: tags::tag(&metadata, "title").or_else(|| tags::tag(&metadata, "name")),
+                    language: tags::tag(&metadata, "language").filter(|language| language != "und"),
                 });
             }
             Type::Subtitle => subtitles += 1,
             _ => {}
         }
     }
-    let tags = input
-        .metadata()
-        .iter()
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    let tags = tags::entries(&input.metadata())
+        .map(|(key, value)| {
+            let shown = |text: &CStr| text.to_string_lossy().into_owned();
+            (shown(key), shown(value))
+        })
         .collect();
     Ok(MediaDetails {
         container,
@@ -299,9 +294,9 @@ fn copy_with_tags(
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), MediaError> {
     let size = std::fs::metadata(source)?.len().max(1);
-    let mut input = format::input(source)?;
+    let mut input = crate::open::input(source)?;
     let muxer = guess_muxer(source)?;
-    let mut output = format::output_as(copy, &muxer)?;
+    let mut output = crate::open::output_as(copy, &muxer)?;
 
     let mut places = Vec::new();
     for stream in input.streams() {
@@ -319,7 +314,7 @@ fn copy_with_tags(
         added.set_time_base(stream.time_base());
         added.set_avg_frame_rate(stream.avg_frame_rate());
         added.set_rate(stream.rate());
-        added.set_metadata(stream.metadata().to_owned());
+        added.set_metadata(tags::copy_of(&stream.metadata(), |_| true));
         // SAFETY: both streams are live, and these are plain fields the muxer reads.
         unsafe {
             (*added.as_mut_ptr()).disposition = (*stream.as_ptr()).disposition;
@@ -331,20 +326,21 @@ fn copy_with_tags(
         places.push(Some((added.index(), stream.time_base())));
     }
     for chapter in input.chapters() {
-        let title = chapter.metadata().get("title").unwrap_or("").to_owned();
-        output.add_chapter(
+        let metadata = chapter.metadata();
+        let title = tags::raw_tag(&metadata, "title").unwrap_or_default();
+        let mut added = output.add_chapter(
             chapter.id(),
             chapter.time_base(),
             chapter.start(),
             chapter.end(),
-            title,
+            "",
         )?;
+        tags::set_title(&mut added, title);
     }
-    let mut metadata = input.metadata().to_owned();
+    let mut metadata = tags::copy_of(&input.metadata(), |_| true);
     // An MP4 that keeps this twice gives both in one value, which the muxer can't read.
-    if let Some((first, _)) = input
-        .metadata()
-        .get("creation_time")
+    if let Some((first, _)) = tags::tag(&input.metadata(), "creation_time")
+        .as_deref()
         .and_then(|times| times.split_once(';'))
     {
         metadata.set("creation_time", first);
@@ -396,11 +392,14 @@ fn copy_with_tags(
 /// Every tag of a file, each with the stream it is on, or none for the file's own. Streams
 /// FFmpeg hides are left out and not counted, as they are in a copy.
 fn all_tags(path: &Path) -> Result<Vec<(Option<usize>, String, String)>, MediaError> {
-    let input = format::input(path)?;
+    let input = crate::open::input(path)?;
     let mut tags = Vec::new();
     let mut add = |stream, metadata: ffmpeg::DictionaryRef| {
-        for (key, value) in metadata.iter() {
-            tags.push((stream, key.to_ascii_lowercase(), value.to_owned()));
+        for (key, value) in tags::entries(&metadata) {
+            // Spelled out where it isn't plain letters, so two different values that aren't
+            // UTF-8 never look the same.
+            let value = value.to_bytes().escape_ascii().to_string();
+            tags.push((stream, key.to_string_lossy().to_ascii_lowercase(), value));
         }
     };
     add(None, input.metadata());
@@ -444,12 +443,7 @@ fn lost_tags(source: &Path, copy: &Path, changes: &TagChanges) -> Result<Vec<Str
 }
 
 fn set_or_remove(metadata: &mut ffmpeg::Dictionary, key: &str, value: &str) {
-    let mut kept = ffmpeg::Dictionary::new();
-    for (name, existing) in metadata.iter() {
-        if !name.eq_ignore_ascii_case(key) {
-            kept.set(name, existing);
-        }
-    }
+    let mut kept = tags::copy_of(metadata, |name| !tags::is_named(name, key));
     if !value.trim().is_empty() {
         kept.set(key, value.trim());
     }

@@ -16,7 +16,7 @@ use ffmpeg_next::{
     util::rational::Rational,
 };
 
-use crate::{error::MediaError, turn::Orientation};
+use crate::{error::MediaError, tags, turn::Orientation};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoInfo {
@@ -154,7 +154,7 @@ fn video_stream_of(
 pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
     crate::init()?;
     let size_bytes = std::fs::metadata(path)?.len();
-    let input = ffmpeg::format::input(path)?;
+    let input = crate::open::input(path)?;
     let still = is_image_format(input.format().name());
 
     let video = match video_stream_of(&input) {
@@ -223,11 +223,8 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
             channels: decoder.channels(),
             sample_rate: decoder.rate(),
             // An MP4 written in pieces, as recordings are, keeps the name as "name".
-            title: metadata
-                .get("title")
-                .or_else(|| metadata.get("name"))
-                .map(str::to_owned),
-            language: metadata.get("language").map(str::to_owned),
+            title: tags::tag(&metadata, "title").or_else(|| tags::tag(&metadata, "name")),
+            language: tags::tag(&metadata, "language"),
         });
     }
 
@@ -276,7 +273,7 @@ pub fn scan_frames(
     mut progress: impl FnMut(f32),
 ) -> Result<FrameIndex, MediaError> {
     crate::init()?;
-    let mut input = ffmpeg::format::input(path)?;
+    let mut input = crate::open::input(path)?;
     let video_index = input
         .streams()
         .best(Type::Video)

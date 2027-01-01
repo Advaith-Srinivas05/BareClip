@@ -8,7 +8,7 @@ use std::{
 
 use bareclip_core::time::Ticks;
 use ffmpeg_next as ffmpeg;
-use ffmpeg_next::{Discard, Packet, codec, format, frame, media::Type, software::scaling};
+use ffmpeg_next::{Discard, Packet, codec, frame, media::Type, software::scaling};
 
 use crate::{
     error::MediaError,
@@ -46,7 +46,7 @@ pub fn read_strip_pictures(
     mut found: impl FnMut(StripPicture),
 ) -> Result<(), MediaError> {
     crate::init()?;
-    let mut input = format::input(path)?;
+    let mut input = crate::open::input(path)?;
     let stream = input
         .streams()
         .best(Type::Video)
@@ -176,6 +176,22 @@ const PEAKS_PER_SECOND: u32 = 50;
 /// Anything no louder than this is silence with a little noise, not sound worth scaling up.
 const SILENCE_PEAK: u8 = 2;
 
+/// How far past the end a file states its sound can go on, since many state it a little short.
+const PEAKS_PAST_END: usize = PEAKS_PER_SECOND as usize;
+/// The most peaks ever kept, which is a week. A damaged file can put its sound, or its end,
+/// thousands of years on, and there isn't the memory for a peak for each moment until then.
+const MOST_PEAKS: usize = 7 * 24 * 60 * 60 * PEAKS_PER_SECOND as usize;
+
+/// How many peaks to keep of a file that says it ends `end` seconds in.
+fn peaks_to_keep(end: Option<f64>) -> usize {
+    let Some(end) = end else {
+        return MOST_PEAKS;
+    };
+    ((end * f64::from(PEAKS_PER_SECOND)) as usize)
+        .saturating_add(PEAKS_PAST_END)
+        .min(MOST_PEAKS)
+}
+
 /// Scales peaks so a video's loudest moment fills the height, along a curve that keeps quiet
 /// parts visible. On a straight scale, ordinary speech and game sound look nearly flat.
 fn shaped_for_showing(peaks: &mut [u8]) {
@@ -198,6 +214,7 @@ pub fn read_sound_shape(
 ) -> Result<Option<SoundShape>, MediaError> {
     let mut audio = AudioPreview::open(path, SHAPE_SAMPLE_RATE)?;
     let channels_frames_per_peak = i64::from(SHAPE_SAMPLE_RATE / PEAKS_PER_SECOND);
+    let most = peaks_to_keep(audio.stated_end());
     let mut peaks: Vec<u8> = Vec::new();
     if audio.track_count() == 0 {
         return Ok(Some(SoundShape::default()));
@@ -213,6 +230,9 @@ pub fn read_sound_shape(
                     let Ok(peak) = usize::try_from(at / channels_frames_per_peak) else {
                         continue;
                     };
+                    if peak >= most {
+                        continue;
+                    }
                     if peak >= peaks.len() {
                         peaks.resize(peak + 1, 0);
                     }
@@ -300,6 +320,14 @@ mod tests {
             "a quarter of the loudest shows at half height"
         );
         assert_eq!(peaks[2], 0);
+    }
+
+    #[test]
+    fn peaks_are_kept_a_little_past_the_stated_end_and_never_past_a_week() {
+        assert_eq!(peaks_to_keep(Some(10.0)), 550);
+        assert_eq!(peaks_to_keep(Some(-5.0)), 50);
+        assert_eq!(peaks_to_keep(None), MOST_PEAKS);
+        assert_eq!(peaks_to_keep(Some(1e18)), MOST_PEAKS);
     }
 
     #[test]

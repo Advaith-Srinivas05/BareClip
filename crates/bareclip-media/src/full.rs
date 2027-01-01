@@ -132,7 +132,7 @@ pub struct PictureReader {
 impl PictureReader {
     pub fn open(path: &Path) -> Result<Self, MediaError> {
         crate::init()?;
-        let mut input = format::input(path)?;
+        let mut input = crate::open::input(path)?;
         let stream = input
             .streams()
             .best(Type::Video)
@@ -758,7 +758,7 @@ impl VideoWriter {
         pixel: Pixel,
         growing: bool,
     ) -> Result<Self, MediaError> {
-        let mut output = format::output(temporary)?;
+        let mut output = crate::open::output(temporary)?;
         let video_time_base = Rational(settings.frame_rate.1, settings.frame_rate.0);
         {
             let id = match settings.format {

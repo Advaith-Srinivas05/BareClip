@@ -34,6 +34,8 @@ const WINDOW_ICON: &[u8] = include_bytes!("../../../assets/brand/png/app-icon-64
 const GPU_VARIABLE: &str = "BARECLIP_GPU";
 
 fn main() -> eframe::Result {
+    // First, so it covers every DLL loaded by name from here on.
+    keep_dlls_out_of_the_current_folder();
     let launch = handoff::read_launch(std::env::args_os().skip(1));
     if launch.kind == handoff::LaunchKind::RefreshFileTypes {
         tell_explorer_file_types_changed();
@@ -74,6 +76,13 @@ fn main() -> eframe::Result {
         return open_window(None, waiting);
     }
     result
+}
+
+/// Keeps Windows from looking in the current folder for a DLL asked for by name alone. Opening a
+/// video can make its folder the current one, and a DLL beside a video must never run.
+fn keep_dlls_out_of_the_current_folder() {
+    // SAFETY: the name is an empty one ending in a zero, which takes the current folder out.
+    unsafe { windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW([0].as_ptr()) };
 }
 
 /// Tells Explorer that which programs open which files changed, so icons and Open with show it
@@ -252,6 +261,13 @@ fn build_editor(
 fn window_gpu_options(wanted: Option<GpuId>) -> eframe::egui_wgpu::WgpuConfiguration {
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+    // Windows' own shader compiler. The default first looks for one the app doesn't come with, in
+    // every folder Windows searches for DLLs.
+    setup
+        .instance_descriptor
+        .backend_options
+        .dx12
+        .shader_compiler = eframe::wgpu::Dx12Compiler::Fxc;
     if let Some(wanted) = wanted {
         setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
             pick_window_chip(adapters, surface, wanted)
@@ -475,6 +491,88 @@ mod tests {
         let icon = eframe::icon_data::from_png_bytes(WINDOW_ICON).unwrap();
 
         assert_eq!((icon.width, icon.height), (64, 64));
+    }
+
+    /// The other compiler is a DLL the app doesn't come with, so Windows would look for it in
+    /// other folders.
+    #[test]
+    fn the_window_only_uses_the_shader_compiler_windows_has() {
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = window_gpu_options(None).wgpu_setup
+        else {
+            panic!("the window opens its own GPU");
+        };
+
+        assert!(matches!(
+            setup
+                .instance_descriptor
+                .backend_options
+                .dx12
+                .shader_compiler,
+            eframe::wgpu::Dx12Compiler::Fxc
+        ));
+    }
+
+    const PLANTED_DLL: &str = "bareclip-planted-test.dll";
+    const PLANTED_FOLDER: &str = "BARECLIP_PLANTED_FOLDER";
+
+    /// Whether Windows finds the planted DLL by its name alone.
+    fn planted_dll_loads() -> bool {
+        use windows_sys::Win32::{Foundation::FreeLibrary, System::LibraryLoader::LoadLibraryExW};
+        let name: Vec<u16> = PLANTED_DLL.encode_utf16().chain([0]).collect();
+        // SAFETY: the name ends in a zero, and the DLL is a copy of one of Windows' own.
+        let library = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0) };
+        if library.is_null() {
+            return false;
+        }
+        // SAFETY: it was loaded just above, and nothing from it is in use.
+        unsafe { FreeLibrary(library) };
+        true
+    }
+
+    /// Not a test itself: `a_dll_in_the_current_folder_is_not_loaded` runs it as another process.
+    #[test]
+    #[ignore = "only runs as a helper of another test"]
+    fn look_for_the_planted_dll() {
+        let Some(folder) = std::env::var_os(PLANTED_FOLDER) else {
+            return;
+        };
+        let found = planted_dll_loads();
+        keep_dlls_out_of_the_current_folder();
+        let found_after = planted_dll_loads();
+        std::fs::write(
+            std::path::Path::new(&folder).join("found"),
+            format!("{found} {found_after}"),
+        )
+        .expect("it can be written");
+    }
+
+    /// Run in a process of its own because the current folder and where Windows looks for DLLs
+    /// are for the whole process.
+    #[test]
+    fn a_dll_in_the_current_folder_is_not_loaded() {
+        let folder = std::env::temp_dir().join(format!("bareclip-planted-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the folder can be created");
+        let windows = std::env::var_os("SystemRoot").expect("Windows says where it is");
+        std::fs::copy(
+            std::path::Path::new(&windows).join("System32/version.dll"),
+            folder.join(PLANTED_DLL),
+        )
+        .expect("a harmless DLL can be copied");
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::look_for_the_planted_dll"])
+            .env(PLANTED_FOLDER, &folder)
+            .current_dir(&folder)
+            .status()
+            .expect("the helper starts");
+
+        assert!(status.success());
+        let found = std::fs::read_to_string(folder.join("found")).expect("the helper looked");
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(
+            found, "true false",
+            "found in the current folder before, and not after"
+        );
     }
 
     /// The taskbar's icon comes from the exe, so the exe has to hold it at the sizes asked for.

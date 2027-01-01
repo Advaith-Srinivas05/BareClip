@@ -189,3 +189,53 @@ fn reading_the_sound_stops_when_cancelled() {
 
     assert!(shape.is_none());
 }
+
+/// Two seconds of tone, whose last few blocks claim to be thousands of years on.
+fn wild_time_mkv(name: &str, stated_length: Option<f64>) -> std::path::PathBuf {
+    let path = output_path(name, "mkv");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"])
+        .args(["-c:a", "pcm_s16le", "-bsf:a"])
+        .arg("setts=ts=if(gte(N\\,90)\\,100000000000/TB\\,TS)")
+        .arg(&path)
+        .status()
+        .expect("ffmpeg is on PATH");
+    assert!(status.success());
+    if let Some(length) = stated_length {
+        let mut bytes = std::fs::read(&path).expect("it reads");
+        // The length, as eight bytes of a number of milliseconds.
+        let at = bytes
+            .windows(3)
+            .position(|window| window == [0x44, 0x89, 0x88])
+            .expect("the file states its length");
+        bytes[at + 3..at + 11].copy_from_slice(&(length * 1000.0).to_be_bytes());
+        std::fs::write(&path, bytes).expect("it writes");
+    }
+    path
+}
+
+#[test]
+fn a_wild_time_in_the_sound_leaves_the_rest_of_its_shape() {
+    // Whether the file states its real length, one as wild as the time, or none at all.
+    for (name, stated_length) in [
+        ("wild-stated", Some(2.0)),
+        ("wild-length", None),
+        ("wild-unknown", Some(0.0)),
+    ] {
+        let shape = read_sound_shape(
+            &wild_time_mkv(name, stated_length),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .expect("the sound can be read")
+        .expect("it was not cancelled");
+
+        let covered = shape.peaks.len() as f64 / f64::from(shape.peaks_per_second);
+        assert!((1.5..3.1).contains(&covered), "{name}: {covered}");
+        assert!(
+            shape.peak_between(seconds(0.5), seconds(1.0)) > 0.9,
+            "{name}"
+        );
+    }
+}

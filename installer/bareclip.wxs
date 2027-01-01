@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Installs for one user with no administrator prompt, or for everyone with one. -->
+<!-- Program Files already only lets administrators change what is in it. -->
+<?define OutsideProgramFiles = "NOT (INSTALLFOLDER ~<< REAL_PROGRAM_FILES OR INSTALLFOLDER ~<< REAL_PROGRAM_FILES_X86)" ?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*"
            Name="BareClip"
@@ -57,6 +59,11 @@
     <Binary Id="SetupHelper" SourceFile="$(var.SetupDll)" />
     <CustomAction Id="BrowseForFolder" BinaryKey="SetupHelper" DllEntry="BrowseForFolder" Execute="immediate" Return="ignore" />
 
+    <!-- An install for everyone outside Program Files locks its folder, so first it must hold
+         nothing but an earlier BareClip. The path of anything else comes back in OTHER_FILE. -->
+    <CustomAction Id="CheckFolder" BinaryKey="SetupHelper" DllEntry="CheckFolder" Execute="immediate" Return="check" />
+    <CustomAction Id="FolderHasOtherFiles" Error="To install for everyone, BareClip needs a folder with nothing else in it. Choose another folder, or move this out of it first: [OTHER_FILE]" />
+
     <!-- An upgrade keeps the earlier choices, and stays in the same place so there is only
          ever one copy. Windows only finds an earlier copy installed the same way. -->
     <Property Id="SAVED_PARENT_USER" Secure="yes">
@@ -110,6 +117,9 @@
            earlier copy was for everyone, so an unattended upgrade not told so would remove that
            copy and then fail to install. It stops here instead, before anything is removed. -->
       <Custom Action="NeedsAdminToUpdate" After="FindRelatedProducts"><![CDATA[WIX_UPGRADE_DETECTED AND ALLUSERS = 1 AND NOT Privileged AND NOT Installed]]></Custom>
+      <!-- Before the earlier copy is removed, and as soon as the folder is settled. -->
+      <Custom Action="CheckFolder" After="CostFinalize"><![CDATA[ALLUSERS = 1 AND NOT Installed AND $(var.OutsideProgramFiles)]]></Custom>
+      <Custom Action="FolderHasOtherFiles" After="CheckFolder">OTHER_FILE</Custom>
       <Custom Action="RefreshFileTypes" After="WriteRegistryValues">NOT REMOVE~="ALL"</Custom>
       <Custom Action="RefreshFileTypesGone" After="RemoveRegistryValues">REMOVE~="ALL"</Custom>
     </InstallExecuteSequence>
@@ -221,7 +231,11 @@
           <Publish Property="INSTALLFOLDER" Value="[INSTALLFOLDER]BareClip\" Order="2"><![CDATA[NOT (INSTALLFOLDER ~>> "\BareClip\")]]></Publish>
           <Publish Event="SetTargetPath" Value="INSTALLFOLDER" Order="3">INSTALLFOLDER</Publish>
           <Publish Event="SpawnDialog" Value="NeedsAdminDlg" Order="4"><![CDATA[MSIINSTALLPERUSER AND (INSTALLFOLDER ~<< REAL_PROGRAM_FILES OR INSTALLFOLDER ~<< REAL_PROGRAM_FILES_X86 OR INSTALLFOLDER ~<< WindowsFolder)]]></Publish>
-          <Publish Event="NewDialog" Value="ReadyDlg" Order="5"><![CDATA[NOT MSIINSTALLPERUSER OR NOT (INSTALLFOLDER ~<< REAL_PROGRAM_FILES OR INSTALLFOLDER ~<< REAL_PROGRAM_FILES_X86 OR INSTALLFOLDER ~<< WindowsFolder)]]></Publish>
+          <!-- Cleared first, as it may be left from another folder. -->
+          <Publish Property="OTHER_FILE" Value="{}" Order="5">1</Publish>
+          <Publish Event="DoAction" Value="CheckFolder" Order="6"><![CDATA[NOT MSIINSTALLPERUSER AND $(var.OutsideProgramFiles)]]></Publish>
+          <Publish Event="SpawnDialog" Value="OtherFilesDlg" Order="7">OTHER_FILE</Publish>
+          <Publish Event="NewDialog" Value="ReadyDlg" Order="8"><![CDATA[NOT OTHER_FILE AND (NOT MSIINSTALLPERUSER OR NOT (INSTALLFOLDER ~<< REAL_PROGRAM_FILES OR INSTALLFOLDER ~<< REAL_PROGRAM_FILES_X86 OR INSTALLFOLDER ~<< WindowsFolder))]]></Publish>
         </Control>
         <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
           <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
@@ -231,6 +245,13 @@
       <Dialog Id="NeedsAdminDlg" Width="270" Height="105" Title="[ProductName] Setup">
         <Control Id="Message" Type="Text" X="15" Y="15" Width="240" Height="50" NoPrefix="yes" Text="Only administrators can install in that folder. Choose another folder, or go back and choose Everyone on this PC." />
         <Control Id="OK" Type="PushButton" X="107" Y="77" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIOK)">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+      </Dialog>
+
+      <Dialog Id="OtherFilesDlg" Width="270" Height="125" Title="[ProductName] Setup">
+        <Control Id="Message" Type="Text" X="15" Y="15" Width="240" Height="72" NoPrefix="yes" Text="To install for everyone, BareClip needs a folder with nothing else in it. Choose another folder, or move this out of it first: [OTHER_FILE]" />
+        <Control Id="OK" Type="PushButton" X="107" Y="97" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIOK)">
           <Publish Event="EndDialog" Value="Return">1</Publish>
         </Control>
       </Dialog>
@@ -339,6 +360,16 @@
         <File Id="AvUtil" Source="$(var.FfmpegBin)\avutil-61.dll" />
         <File Id="SwResample" Source="$(var.FfmpegBin)\swresample-7.dll" />
         <File Id="SwScale" Source="$(var.FfmpegBin)\swscale-10.dll" />
+        <!-- For everyone, only SYSTEM and administrators can change the folder and what is put
+             in it. Other accounts can read and run, and so can the folder's owner, who could
+             otherwise change these permissions back. Nothing comes from the parent folder, as a
+             folder on a drive's root lets every account change what is in it. Just me keeps the
+             folder's usual permissions. -->
+        <CreateFolder>
+          <PermissionEx Id="LockInstallFolder" Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;OW)">
+            <Condition><![CDATA[ALLUSERS = 1 AND $(var.OutsideProgramFiles)]]></Condition>
+          </PermissionEx>
+        </CreateFolder>
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
       </Component>
       <Component Id="Choices" Guid="D7F2A614-90BE-4C3D-A1E8-5B06C94F7E21">

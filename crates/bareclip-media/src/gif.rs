@@ -503,7 +503,7 @@ impl GifWriter {
         video.set_frame_rate(Some(Rational(self.frame_rate.0, self.frame_rate.1)));
         let mut encoder = video.open()?;
 
-        let mut output = format::output_as(path, "gif")?;
+        let mut output = crate::open::output_as(path, "gif")?;
         output
             .add_stream(encoder::find(codec::Id::GIF))?
             .set_parameters(&*encoder);

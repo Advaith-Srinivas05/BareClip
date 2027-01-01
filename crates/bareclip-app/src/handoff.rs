@@ -14,16 +14,18 @@ use std::{
     io::{Read, Write},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::{FromRawHandle, OwnedHandle},
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bareclip_core::{time::Ticks, timeline::TimeRange};
@@ -33,13 +35,21 @@ use windows_sys::Win32::{
         ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HWND,
         INVALID_HANDLE_VALUE, LPARAM,
     },
-    Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND},
+    Security::{
+        GetLengthSid, GetTokenInformation, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    },
+    Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION,
+    },
     System::{
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+            ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            WaitNamedPipeW,
         },
         RemoteDesktop::ProcessIdToSessionId,
+        Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
     },
     UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
@@ -71,6 +81,9 @@ pub const NEW_WINDOW_FLAG: &str = "--new-window";
 
 /// More than any list of paths Explorer would send, so a stray writer can't fill memory.
 const LARGEST_MESSAGE: u64 = 4 << 20;
+
+/// Far longer than an open window takes to answer. After this the file opens without it.
+const LONGEST_HAND_OVER: Duration = Duration::from_secs(10);
 
 /// How the app was asked to open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +154,23 @@ pub enum HandOver {
 /// Gives the files to the BareClip window used last, or to one just starting.
 pub fn hand_over(prefix: &str, paths: &[PathBuf]) -> HandOver {
     let message = encode(&paths.iter().map(|path| absolute(path)).collect::<Vec<_>>());
+    let prefix = prefix.to_owned();
+    finish_in_time(move || offer(&prefix, &message)).unwrap_or(HandOver::Alone)
+}
+
+/// Runs something that waits on other programs, giving up on one that never answers, because no
+/// window has opened yet to show for it.
+fn finish_in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (sender, done) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    done.recv_timeout(LONGEST_HAND_OVER).ok()
+}
+
+/// Looks for a window to take the files until one does or the shared name is claimed.
+fn offer(prefix: &str, message: &[u8]) -> HandOver {
+    let started = Instant::now();
     let starting = starting_pipe(prefix);
     let own = std::process::id();
     // Another launch can take the shared name between looking for it and claiming it, and
@@ -150,15 +180,18 @@ pub fn hand_over(prefix: &str, paths: &[PathBuf]) -> HandOver {
             .into_iter()
             .filter(|(_, process)| *process != own)
             .collect();
-        if let Some(window) = deliver_to_windows(prefix, &windows, &message) {
+        if let Some(window) = deliver_to_windows(prefix, &windows, message) {
             bring_forward(window);
             return HandOver::Delivered;
         }
-        if send(&starting, &message) {
+        if send(&starting, message) {
             return HandOver::Delivered;
         }
         if let Some(pipe) = create_pipe(&starting, true) {
             return HandOver::Claimed(pipe);
+        }
+        if started.elapsed() > LONGEST_HAND_OVER {
+            break;
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -317,7 +350,6 @@ impl Inbox {
 }
 
 fn pipe_handle(pipe: &OwnedHandle) -> HANDLE {
-    use std::os::windows::io::AsRawHandle;
     pipe.as_raw_handle()
 }
 
@@ -346,11 +378,25 @@ fn create_pipe(name: &str, first: bool) -> Option<OwnedHandle> {
     (handle != INVALID_HANDLE_VALUE).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-/// Writes the files to a pipe. False if nothing is listening there.
+/// Writes the files to a pipe. False if nothing is listening there, or only another account's
+/// program is.
 fn send(name: &str, message: &[u8]) -> bool {
+    send_if(name, message, is_own_account)
+}
+
+/// Writes to a pipe only if the process listening there is `trusted`. Any account can take a
+/// name nobody holds, and would learn which files are opened and keep them from opening.
+fn send_if(name: &str, message: &[u8], trusted: fn(u32) -> bool) -> bool {
     for _ in 0..20 {
-        match OpenOptions::new().write(true).open(name) {
-            Ok(mut pipe) => return pipe.write_all(message).is_ok(),
+        let opened = OpenOptions::new()
+            .write(true)
+            // Lets the listener see who is sending, but never act as them.
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name);
+        match opened {
+            Ok(mut pipe) => {
+                return listener(&pipe).is_some_and(trusted) && pipe.write_all(message).is_ok();
+            }
             // Every copy is busy with another sender, so wait for one to come free.
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => unsafe {
                 WaitNamedPipeW(wide(name).as_ptr(), 1000);
@@ -359,6 +405,60 @@ fn send(name: &str, message: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// The process listening on a pipe this one has opened.
+fn listener(pipe: &File) -> Option<u32> {
+    let mut process = 0;
+    // SAFETY: the pipe is open, and the number is written in place.
+    let known = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut process) } != 0;
+    known.then_some(process)
+}
+
+/// Whether a process runs as the same account as this one.
+fn is_own_account(process: u32) -> bool {
+    same_account(account_of(process), account_of(std::process::id()))
+}
+
+/// An account Windows won't name counts as another. Being wrong that way opens a window more than
+/// was needed, and the other way gives a file's name to a stranger and never opens it.
+fn same_account(theirs: Option<Vec<u8>>, ours: Option<Vec<u8>>) -> bool {
+    theirs.is_some() && theirs == ours
+}
+
+/// The account a process runs as, as Windows' own identifier for it, or `None` if Windows won't
+/// say, as for most processes of other accounts.
+fn account_of(process: u32) -> Option<Vec<u8>> {
+    let owned = |handle: HANDLE| {
+        // SAFETY: the handle was just opened here, so nothing else closes it.
+        (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+    };
+    // Whole numbers of 8 bytes, because the answer starts with a pointer. It points further into
+    // the same buffer, at the identifier.
+    let mut answer = [0u64;
+        (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u64>())];
+    // SAFETY: both handles stay open until the end, the buffer is as big as is said, and the
+    // identifier is only read once Windows has filled it in.
+    unsafe {
+        let process = owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process))?;
+        let mut token = ptr::null_mut();
+        OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token);
+        let token = owned(token)?;
+        let mut length = 0;
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            answer.as_mut_ptr().cast(),
+            size_of_val(&answer) as u32,
+            &mut length,
+        ) == 0
+        {
+            return None;
+        }
+        let account = (*answer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let length = GetLengthSid(account) as usize;
+        Some(std::slice::from_raw_parts(account.cast::<u8>(), length).to_vec())
+    }
 }
 
 /// Pipe names are shared by everyone signed in to the PC, so the shared one carries the
@@ -498,16 +598,20 @@ fn decode_first_form(units: &[u16]) -> Vec<PathBuf> {
 /// the editor itself when none is open.
 pub fn send_clip_to_editor(prefix: &str, clip: &Handed) -> bool {
     let message = encode_clips(std::slice::from_ref(clip));
-    let own = std::process::id();
-    let windows: Vec<(HWND, u32)> = windows_top_down()
-        .into_iter()
-        .filter(|(_, process)| *process != own)
-        .collect();
-    if let Some(window) = deliver_to_windows(prefix, &windows, &message) {
-        bring_forward(window);
-        return true;
-    }
-    send(&starting_pipe(prefix), &message)
+    let prefix = prefix.to_owned();
+    finish_in_time(move || {
+        let own = std::process::id();
+        let windows: Vec<(HWND, u32)> = windows_top_down()
+            .into_iter()
+            .filter(|(_, process)| *process != own)
+            .collect();
+        if let Some(window) = deliver_to_windows(&prefix, &windows, &message) {
+            bring_forward(window);
+            return true;
+        }
+        send(&starting_pipe(&prefix), &message)
+    })
+    .unwrap_or(false)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -531,10 +635,7 @@ pub fn window_answers(prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        sync::atomic::{AtomicU32, Ordering},
-        time::Instant,
-    };
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A name no other test, and no real BareClip, is using.
     fn test_prefix() -> String {
@@ -747,6 +848,104 @@ mod tests {
         assert!(
             create_pipe(&name, true).is_none(),
             "the name stays taken while it listens"
+        );
+    }
+
+    #[test]
+    fn a_listener_can_see_who_sent_but_never_act_as_them() {
+        use windows_sys::Win32::{
+            Security::{RevertToSelf, SecurityIdentification, TokenImpersonationLevel},
+            System::{
+                Pipes::ImpersonateNamedPipeClient,
+                Threading::{GetCurrentThread, OpenThreadToken},
+            },
+        };
+
+        let name = window_pipe(&test_prefix(), 1);
+        let pipe = create_pipe(&name, false).expect("the name is free");
+        assert!(send(&name, b"ab"), "the pipe's buffer takes it");
+        let mut pipe = File::from(pipe);
+        let mut message = [0; 2];
+        // Windows only lets a listener ask once it has read something.
+        pipe.read_exact(&mut message).expect("it arrived");
+
+        let mut level = -1;
+        // SAFETY: the pipe and token are open, and the level is as big as is said.
+        let asked = unsafe {
+            let mut token = ptr::null_mut();
+            let mut length = 0;
+            let asked = ImpersonateNamedPipeClient(pipe.as_raw_handle()) != 0
+                && OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) != 0
+                && GetTokenInformation(
+                    token,
+                    TokenImpersonationLevel,
+                    (&raw mut level).cast(),
+                    size_of_val(&level) as u32,
+                    &mut length,
+                ) != 0;
+            assert_ne!(RevertToSelf(), 0);
+            if !token.is_null() {
+                drop(OwnedHandle::from_raw_handle(token));
+            }
+            asked
+        };
+        assert!(asked, "Windows says how far the listener may go");
+        assert_eq!(level, SecurityIdentification);
+    }
+
+    #[test]
+    fn a_listener_that_isnt_trusted_is_told_nothing() {
+        let name = window_pipe(&test_prefix(), 1);
+        let pipe = create_pipe(&name, false).expect("the name is free");
+
+        assert!(!send_if(&name, b"C:\\secret.mp4", |_| false));
+
+        let mut read = Vec::new();
+        let _ = File::from(pipe).read_to_end(&mut read);
+        assert!(read.is_empty(), "not even the name of a file");
+    }
+
+    #[test]
+    fn the_listener_asked_about_is_the_process_that_made_the_pipe() {
+        let name = window_pipe(&test_prefix(), 1);
+        let _pipe = create_pipe(&name, false).expect("the name is free");
+        let opened = OpenOptions::new().write(true).open(&name).unwrap();
+        assert_eq!(listener(&opened), Some(std::process::id()));
+        assert!(is_own_account(std::process::id()));
+    }
+
+    #[test]
+    fn only_the_same_account_is_trusted_and_an_unknown_one_never_is() {
+        let ours = account_of(std::process::id());
+        assert!(ours.is_some(), "Windows always says who this process is");
+        assert!(same_account(ours.clone(), ours.clone()));
+
+        // Windows' own account, S-1-5-18.
+        let system = vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        assert!(!same_account(Some(system), ours.clone()));
+        assert!(!same_account(None, ours));
+        assert!(!same_account(None, None));
+        // The System process, which every PC has under this number.
+        assert!(!is_own_account(4));
+    }
+
+    #[test]
+    fn a_name_held_by_something_that_never_answers_doesnt_stop_the_window_opening() {
+        let prefix = test_prefix();
+        let name = starting_pipe(&prefix);
+        let _holder = create_pipe(&name, true).expect("the name is free");
+        // Its only copy is taken, so everyone after waits for one that never comes.
+        let _taken = OpenOptions::new().write(true).open(&name).unwrap();
+
+        let (sender, done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let handed = hand_over(&prefix, &[PathBuf::from("a.mp4")]);
+            let _ = sender.send(matches!(handed, HandOver::Alone));
+        });
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(30)),
+            Ok(true),
+            "it opens a window of its own"
         );
     }
 

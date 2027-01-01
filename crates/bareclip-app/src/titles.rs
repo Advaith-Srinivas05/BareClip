@@ -1457,6 +1457,12 @@ impl Editor {
 
     /// Gives a title a logo, if the file can be read as a picture.
     pub(super) fn set_title_logo(&mut self, id: MediaId, path: PathBuf) {
+        // A project is text, so it can't hold a path that isn't, and couldn't be saved with one.
+        if path.to_str().is_none() {
+            let problem = bareclip_media::MediaError::BrokenName;
+            self.notice = Some(format!("{} can't be used. {problem}", path.display()));
+            return;
+        }
         if bareclip_media::read_still(&path).is_err() {
             self.notice = Some(format!("{} can't be read as a picture.", path.display()));
             return;

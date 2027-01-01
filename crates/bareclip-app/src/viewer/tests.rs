@@ -4569,3 +4569,43 @@ fn in_a_narrow_window_info_lies_over_the_picture_and_keeps_the_wheel_off_it() {
     assert_eq!(viewer.zoom, fit, "nothing zoomed");
     screen_camera::SCREEN.set([1280, 720]);
 }
+
+#[test]
+fn a_file_whose_name_isnt_unicode_plays_and_next_goes_past_it() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let ctx = context();
+    let folder = temporary_folder("broken-name");
+    // Half an emoji, as a name cut at a fixed length can end in.
+    let mut name = std::ffi::OsString::from("b ");
+    name.push(std::ffi::OsString::from_wide(&[0xD83D]));
+    name.push(".mp4");
+    let broken = folder.join(name);
+    let (first, last) = (folder.join("a.mp4"), folder.join("c.mp4"));
+    for path in [&first, &broken, &last] {
+        std::fs::copy(video(), path).unwrap();
+    }
+
+    let mut viewer = opened(&ctx, &first);
+    for path in [&broken, &last] {
+        wait_for(&ctx, &mut viewer, "the folder", |viewer| {
+            viewer.next_file().is_some()
+        });
+        viewer.go_to_neighbour(&ctx, true);
+        assert_eq!(viewer.current_path(), Some(path.as_path()));
+        assert!(viewer.failed.is_none() && viewer.is_playing());
+        wait_for(&ctx, &mut viewer, "its picture", |viewer| {
+            viewer.picture.is_some()
+        });
+    }
+
+    // As when another window hands it over, and the picture goes beside it.
+    viewer.open(&ctx, &broken);
+    wait_for(&ctx, &mut viewer, "its picture", |viewer| {
+        viewer.picture.is_some()
+    });
+    click_named(&ctx, &mut viewer, "Save frame");
+    wait_for(&ctx, &mut viewer, "the picture to save", |viewer| {
+        viewer.saved_picture.is_some()
+    });
+}

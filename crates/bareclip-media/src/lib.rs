@@ -8,6 +8,7 @@ mod full;
 mod gif;
 mod media_foundation;
 mod nal;
+mod open;
 mod picture_file;
 mod preview;
 mod probe;
@@ -17,6 +18,7 @@ mod screen;
 mod sound_cut;
 mod still;
 mod strip;
+mod tags;
 mod turn;
 
 pub use details::{

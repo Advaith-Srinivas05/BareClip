@@ -187,9 +187,9 @@ impl ProjectFile {
         self.version < FIRST_VERSION_WITH_CANVAS
     }
 
-    pub fn to_text(&self) -> String {
-        // Nothing here can fail to serialise: it has no maps or non-string keys.
-        serde_json::to_string_pretty(self).unwrap_or_default()
+    /// Fails for a path that isn't valid Unicode, which text can't hold.
+    pub fn to_text(&self) -> io::Result<String> {
+        serde_json::to_string_pretty(self).map_err(io::Error::other)
     }
 
     pub fn from_text(text: &str) -> Result<Self, ProjectError> {
@@ -308,9 +308,20 @@ mod tests {
     fn a_project_survives_being_written_and_read_back() {
         let file = file();
 
-        let back = ProjectFile::from_text(&file.to_text()).expect("it can be read");
+        let back = ProjectFile::from_text(&file.to_text().expect("it can be written"))
+            .expect("it can be read");
 
         assert_eq!(back, file);
+    }
+
+    #[test]
+    fn a_path_that_isnt_unicode_fails_rather_than_giving_empty_text() {
+        use std::os::windows::ffi::OsStringExt;
+        let mut project = file();
+        project.media[0].path = PathBuf::from(std::ffi::OsString::from_wide(&[0x61, 0xD83D]));
+
+        assert!(project.to_text().is_err());
+        assert!(file().to_text().is_ok_and(|text| !text.is_empty()));
     }
 
     #[test]
@@ -378,7 +389,8 @@ mod tests {
             background: [10, 20, 30],
         };
 
-        let back = ProjectFile::from_text(&project.to_text()).expect("it can be read");
+        let back = ProjectFile::from_text(&project.to_text().expect("it can be written"))
+            .expect("it can be read");
 
         assert_eq!(back.canvas, project.canvas);
         assert!(!back.predates_canvas());
@@ -423,7 +435,8 @@ mod tests {
         tracks.set_placement(id, placement);
         let file = ProjectFile::capture("x", Vec::new(), &tracks);
 
-        let back = ProjectFile::from_text(&file.to_text()).expect("it can be read");
+        let back = ProjectFile::from_text(&file.to_text().expect("it can be written"))
+            .expect("it can be read");
         let restored = Tracks::restore(&back.tracks, |id| Some(MediaId(id)));
 
         assert_eq!(restored.tracks()[0].clips()[0].placement, placement);
@@ -448,7 +461,8 @@ mod tests {
         tracks.set_clip_sound(detached, cleaned);
         let file = ProjectFile::capture("x", Vec::new(), &tracks);
 
-        let back = ProjectFile::from_text(&file.to_text()).expect("it can be read");
+        let back = ProjectFile::from_text(&file.to_text().expect("it can be written"))
+            .expect("it can be read");
         let restored = Tracks::restore_with_sound(
             &back.tracks,
             &back.audio_tracks,
@@ -502,13 +516,15 @@ mod tests {
         assert!(tracks.tracks()[0].clips()[0].sound.muted);
         assert!(!tracks.tracks()[1].clips()[0].sound.muted);
         assert_eq!(tracks.sound_spans(&|_| true).len(), 1);
-        let saved_again = ProjectFile::capture("old", Vec::new(), &tracks).to_text();
+        let saved_again = ProjectFile::capture("old", Vec::new(), &tracks)
+            .to_text()
+            .expect("it can be written");
         assert!(!saved_again.contains("row_sound"));
     }
 
     #[test]
     fn a_project_with_no_sound_changes_writes_nothing_about_sound() {
-        let text = file().to_text();
+        let text = file().to_text().expect("it can be written");
 
         for word in ["sound", "audio_tracks", "row_sound"] {
             assert!(!text.contains(word), "{word} is in {text}");
@@ -517,7 +533,12 @@ mod tests {
 
     #[test]
     fn a_clip_that_was_not_moved_writes_nothing_about_its_layout() {
-        assert!(!file().to_text().contains("placement"));
+        assert!(
+            !file()
+                .to_text()
+                .expect("it can be written")
+                .contains("placement")
+        );
     }
 
     #[test]
@@ -590,7 +611,8 @@ mod tests {
             title: Title::of_art(art.clone()),
         }];
 
-        let back = ProjectFile::from_text(&project.to_text()).expect("it can be read");
+        let back = ProjectFile::from_text(&project.to_text().expect("it can be written"))
+            .expect("it can be read");
 
         assert_eq!(back, project);
         assert_eq!(back.titles[0].title.art, Some(art));
@@ -598,7 +620,7 @@ mod tests {
 
     #[test]
     fn a_project_without_library_items_writes_nothing_about_them() {
-        let text = file().to_text();
+        let text = file().to_text().expect("it can be written");
         assert!(!text.contains("library"));
         assert!(!text.contains("\"art\""));
     }

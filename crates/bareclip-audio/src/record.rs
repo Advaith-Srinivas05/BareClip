@@ -259,6 +259,14 @@ mod tests {
         thread::sleep(WRITE_EVERY * 3);
     }
 
+    /// Sound taken from the queue may still be being written on a busy machine.
+    fn wait_until_written(recording: &SoundRecording, seconds: f64) {
+        let waiting = Instant::now();
+        while recording.seconds() < seconds && waiting.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn length_of(path: &Path) -> f64 {
         let info = bareclip_media::probe(path).expect("the file can be read");
         assert_eq!(info.audio.len(), 1);
@@ -300,11 +308,7 @@ mod tests {
         feed(&mut producer, 48_000, 1.0, capacity);
         recording.set_paused(false);
         feed(&mut producer, 48_000, 1.0, capacity);
-        // Sound taken from the queue may still be being written on a busy machine.
-        let waiting = Instant::now();
-        while recording.seconds() < 1.97 && waiting.elapsed() < Duration::from_secs(5) {
-            thread::sleep(Duration::from_millis(10));
-        }
+        wait_until_written(&recording, 1.97);
         let seconds = recording.seconds();
         assert!((seconds - 2.0).abs() < 0.03, "{seconds}");
         recording.stop().expect("it finishes");
@@ -388,6 +392,7 @@ mod tests {
         let (mut producer, consumer) = RingBuffer::new(capacity);
         let recording = SoundRecording::start(&path, consumer, 48_000, label()).expect("it starts");
         feed(&mut producer, 48_000, 3.0, capacity);
+        wait_until_written(&recording, 2.97);
         assert!(!recording.has_ended());
 
         // Locked by someone else, the file refuses every write, as a full disk does.

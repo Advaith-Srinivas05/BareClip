@@ -286,6 +286,12 @@ Assert-That ($ExitCode -eq 0) "it installed in a chosen folder (exit $ExitCode)"
 try {
     Assert-That (Test-Path (Join-Path $Parent 'BareClip\bareclip.exe')) 'the app is in a BareClip folder inside the chosen one'
     Assert-That (Test-Path (Join-Path $Parent 'BareClip\licenses\GPL-3.0.txt')) 'and so are the licences'
+    # Only an install for everyone locks its folder. This one belongs to the person who installed it.
+    Assert-That (-not (Get-Acl (Join-Path $Parent 'BareClip')).AreAccessRulesProtected) 'the folder keeps its usual permissions'
+    $Mine = Join-Path $Parent 'BareClip\mine.txt'
+    Set-Content $Mine 'x'
+    Remove-Item $Mine
+    Assert-That (-not (Test-Path $Mine)) 'and this account can still change what is in it'
     Assert-That (-not (Test-Path $InstallDir)) 'nothing went to the usual folder'
     Assert-That (-not (Test-Path $Shortcut)) 'the Start menu shortcut was left out'
     Assert-That (-not (Test-Path $Desktop)) 'the desktop shortcut was left out'

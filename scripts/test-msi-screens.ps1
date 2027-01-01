@@ -284,6 +284,24 @@ try {
         exit 0
     }
 
+    # For everyone, a folder with something else in it is refused, and an empty one isn't.
+    Invoke-Button 'Back'
+    [void](Wait-Control 'Add to the Start menu')
+    $Taken = Join-Path $Parent 'taken\BareClip'
+    New-Item -ItemType Directory -Force $Taken | Out-Null
+    Set-Content (Join-Path $Taken 'clip.txt') 'x'
+    Set-FolderText "$Taken\"
+    Invoke-Button 'Next'
+    [void](Wait-Control 'OK')
+    Save-Picture '10-other-files' 'OK'
+    Assert-That ((Get-AllText (Get-Page)) -like "*nothing else in it*$Taken\clip.txt*") 'a folder with another file in it is refused, naming the file'
+    Invoke-Button 'OK'
+    [void](Wait-Control 'Add to the Start menu')
+    Remove-Item (Join-Path $Taken 'clip.txt')
+    Invoke-Button 'Next'
+    [void](Wait-Control 'Install')
+    Assert-That ((Get-AllText (Get-Page)) -like "*$Taken\*") 'and taken once it is empty'
+
     # Changing your mind puts the folder back.
     Invoke-Button 'Back'
     [void](Wait-Control 'Add to the Start menu')

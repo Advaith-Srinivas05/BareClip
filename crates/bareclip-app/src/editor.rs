@@ -1400,7 +1400,10 @@ impl Editor {
             self.project_name = stem.to_string_lossy().into_owned();
         }
         let file = self.current_file();
-        match write_atomic(&path, file.to_text().as_bytes()) {
+        let written = file
+            .to_text()
+            .and_then(|text| write_atomic(&path, text.as_bytes()));
+        match written {
             Ok(()) => {
                 self.baseline = file;
                 self.project_path = Some(path);
@@ -1721,7 +1724,7 @@ impl Editor {
         let text = file.to_text();
         self.auto_save_write = Some(AutoSaveWrite {
             file: file.clone(),
-            worker: thread::spawn(move || write_atomic(&path, text.as_bytes())),
+            worker: thread::spawn(move || write_atomic(&path, text?.as_bytes())),
         });
     }
 
@@ -2045,6 +2048,11 @@ impl Editor {
     }
 
     fn load(&mut self, ctx: &egui::Context, path: &Path) -> Result<MediaEntry, MediaError> {
+        // A project is text, so it can't hold a path that isn't, and couldn't be saved with one.
+        let saved_path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        if saved_path.to_str().is_none() {
+            return Err(MediaError::BrokenName);
+        }
         let info = probe(path)?;
         let name = path.file_name().map_or_else(
             || "Untitled".to_owned(),
@@ -2097,7 +2105,6 @@ impl Editor {
             .then(|| start_strip_reader(ctx, &info, true, read_sound));
         let id = MediaId(self.next_media);
         self.next_media += 1;
-        let saved_path = std::path::absolute(&info.path).unwrap_or_else(|_| info.path.clone());
         Ok(MediaEntry {
             id,
             saved_path,
@@ -14404,6 +14411,99 @@ mod tests {
         }
     }
 
+    /// A copy of the test clip in a folder, under a name holding half an emoji, which Windows
+    /// allows and a project, being text, can't hold.
+    fn clip_with_a_broken_name(folder: &Path) -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        let mut name = std::ffi::OsString::from("cut off ");
+        name.push(std::ffi::OsString::from_wide(&[0xD83D]));
+        name.push(".mp4");
+        let path = folder.join(name);
+        std::fs::copy(test_clip(), &path).expect("Windows allows the name");
+        path
+    }
+
+    /// A file let go of over the window.
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn a_file_whose_name_isnt_unicode_never_gets_into_a_project() {
+        let ctx = context();
+        let folder = project_folder("broken-name");
+        let broken = clip_with_a_broken_name(&folder);
+
+        let ways: [fn(&mut Editor, &egui::Context, &Path); 4] = [
+            |editor, ctx, path| editor.import(ctx, &[path.to_owned()]),
+            |editor, ctx, path| {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen()),
+                    dropped_files: vec![Arc::new(Dropped(path.to_owned()))],
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| editor.show(ui))
+                    .textures_delta
+                    .clear();
+            },
+            |editor, _, path| editor.edit_files(&[path.to_owned()]),
+            |editor, _, path| {
+                editor.edit_clips(&[crate::handoff::Handed {
+                    path: path.to_owned(),
+                    range: Some(TimeRange {
+                        start: Ticks(0),
+                        end: Ticks::from_seconds(1.0),
+                    }),
+                }]);
+            },
+        ];
+        for (index, add) in ways.into_iter().enumerate() {
+            let mut editor = with_videos(&ctx, &[test_clip()]);
+            let project = folder.join("a.bareclip");
+            assert!(editor.save_to(&project));
+            let saved = std::fs::read(&project).unwrap();
+
+            add(&mut editor, &ctx, &broken);
+            run_frame(&ctx, &mut editor, vec![]);
+
+            assert_eq!(editor.visible_media().count(), 1, "way {index}");
+            let notice = editor.notice.clone().expect("it says why");
+            assert!(notice.contains("Rename"), "way {index}: {notice}");
+            assert!(!editor.has_unsaved_changes(), "way {index}");
+            assert!(editor.save_to(&project));
+            assert_eq!(std::fs::read(&project).unwrap(), saved, "way {index}");
+        }
+    }
+
+    #[test]
+    fn a_video_found_under_a_name_that_isnt_unicode_is_left_out() {
+        let ctx = context();
+        let (project, video) = project_with_movable_video(&ctx, "broken-found");
+        once_free(|| std::fs::remove_file(&video));
+        let broken = clip_with_a_broken_name(project.parent().unwrap());
+        let saved = std::fs::read(&project).unwrap();
+
+        let mut back = Editor::new(&ctx, false);
+        back.settings.auto_save = true;
+        back.open_project(&ctx, &project);
+        back.point_video_at(&ctx, 0, broken);
+        run_frame(&ctx, &mut back, vec![]);
+
+        assert!(back.media.is_empty());
+        assert!(back.notice.as_deref().is_some_and(|n| n.contains("Rename")));
+        assert!(back.auto_save_path().is_none(), "the file isn't touched");
+        assert_eq!(std::fs::read(&project).unwrap(), saved);
+    }
+
     /// A project whose video sits in its own folder, saved and closed.
     fn project_with_movable_video(ctx: &egui::Context, name: &str) -> (PathBuf, PathBuf) {
         let folder = project_folder(name);
@@ -14560,7 +14660,7 @@ mod tests {
         let mut file = editor.current_file();
         file.media[1].path = network.to_owned();
         let project = project_folder(name).join("a.bareclip");
-        std::fs::write(&project, file.to_text()).expect("it can be written");
+        std::fs::write(&project, file.to_text().unwrap()).expect("it can be written");
         project
     }
 
@@ -14704,7 +14804,7 @@ mod tests {
         let mut file = made.current_file();
         file.titles[0].title.logo = Some(logo.clone());
         let project = project_folder("network-logo").join("a.bareclip");
-        std::fs::write(&project, file.to_text()).expect("it can be written");
+        std::fs::write(&project, file.to_text().unwrap()).expect("it can be written");
 
         let mut editor = Editor::new(&ctx, false);
         editor.settings.auto_save = true;
@@ -15288,7 +15388,7 @@ mod tests {
         let ctx = context();
         let (project, _) = project_with_movable_video(&ctx, "auto-save-shorter");
         let file = from_a_longer_video(ProjectFile::read(&project).expect("it can be read"));
-        std::fs::write(&project, file.to_text()).expect("it can be written");
+        std::fs::write(&project, file.to_text().unwrap()).expect("it can be written");
         let mut editor = Editor::new(&ctx, false);
         editor.settings.auto_save = true;
         editor.open_project(&ctx, &project);
@@ -18460,6 +18560,13 @@ mod tests {
         editor.set_title_logo(media, PathBuf::from("no such picture.png"));
         assert!(title_of_clip(&editor, id).logo.is_none());
         assert!(editor.notice.is_some());
+
+        // A real picture, but under a name a project can't hold.
+        let broken = clip_with_a_broken_name(&project_folder("broken-logo"));
+        editor.notice = None;
+        editor.set_title_logo(media, broken);
+        assert!(title_of_clip(&editor, id).logo.is_none());
+        assert!(editor.notice.is_some_and(|n| n.contains("Rename")));
     }
 
     /// A title added at the playhead, and its clip.
@@ -21007,7 +21114,7 @@ mod tests {
             canvas: Canvas::default(),
         };
         file.version = 2;
-        std::fs::write(&path, file.to_text()).expect("it can be written");
+        std::fs::write(&path, file.to_text().unwrap()).expect("it can be written");
 
         let mut editor = Editor::new(&ctx, false);
         editor.open_project(&ctx, &path);

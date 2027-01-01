@@ -1,7 +1,9 @@
 # Checks installing for everyone on this PC: the shared folders and registry, upgrading in place
 # and uninstalling. Run scripts/build-msi.ps1 first, on an administrator account but not from an
 # elevated window. Each step shows the installer's progress bar and asks for permission, unless
-# Windows is set not to.
+# Windows is set not to. Pass -Released with BareClip 1.3.2's own installer to also check updating a
+# copy from before the folder was locked.
+param([string]$Released)
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
@@ -98,4 +100,120 @@ Assert-That (-not (Test-Path $Desktop)) 'the shared desktop shortcut is gone'
 Assert-That (-not (Test-Path 'HKLM:\Software\BareClip')) 'the registry entries are gone'
 Assert-That (-not (Test-Path 'HKLM:\Software\Classes\BareClip.Video')) 'the player''s types are gone'
 Assert-That (-not ((Get-ItemProperty 'HKLM:\Software\RegisteredApplications' -ErrorAction SilentlyContinue).BareClip)) '  and so is its registration'
+
+# Outside Program Files, the installer locks the folder itself. A folder on the drive's root lets
+# every account change what is in it, which is what this is about.
+$Outside = Join-Path "$env:SystemDrive\" "bareclip everyone $PID"
+$Chosen = Join-Path $Outside 'BareClip'
+$ToChosen = @('MSIINSTALLPERUSER=""', "INSTALLFOLDER=`"$Chosen\`"", 'ADD_DESKTOP=""')
+
+function Test-Writable([string]$Folder) {
+    $Probe = Join-Path $Folder 'probe.dll'
+    try { [IO.File]::WriteAllText($Probe, 'x') } catch [UnauthorizedAccessException] { return $false }
+    Remove-Item $Probe
+    return $true
+}
+
+# Reads the permissions, then tries to get round them as this account, whose administrator rights
+# are off in an ordinary window.
+function Assert-Locked([string]$Folder) {
+    $Trusted = 'S-1-5-18', 'S-1-5-32-544'
+    # Write, append, attributes, delete, permissions and owner, and Windows' two broad writes.
+    $Changing = 0x500D0156
+    foreach ($Item in @(Get-Item $Folder) + @(Get-ChildItem $Folder -Recurse -Force)) {
+        $Rules = (Get-Acl -LiteralPath $Item.FullName).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        $Loose = @($Rules | Where-Object { ([int]$_.FileSystemRights -band $Changing) -and $_.IdentityReference.Value -notin $Trusted })
+        Assert-That ($Rules.Count -gt 0 -and $Loose.Count -eq 0) "only administrators can change $($Item.FullName.Substring($Outside.Length + 1))"
+    }
+    Assert-That (Get-Acl $Folder).AreAccessRulesProtected '  and it takes nothing from the folder it is in'
+    Assert-That (-not (Test-Writable $Folder)) '  a DLL can''t be added'
+    Assert-That (-not (Test-Writable (Join-Path $Folder 'licenses'))) '  or put beside the licences'
+    $Refused = $false
+    try { [IO.File]::Open((Join-Path $Folder 'bareclip.exe'), 'Open', 'Write').Dispose() } catch [UnauthorizedAccessException] { $Refused = $true }
+    Assert-That $Refused '  the app can''t be written over'
+    $Refused = $false
+    try {
+        $Open = New-Object Security.AccessControl.DirectorySecurity
+        $Open.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;WD)', 'Access')
+        [IO.Directory]::SetAccessControl($Folder, $Open)
+    }
+    catch [UnauthorizedAccessException] { $Refused = $true }
+    Assert-That $Refused '  and the permissions can''t be changed back'
+    $App = Start-Process (Join-Path $Folder 'bareclip.exe') -ArgumentList '--refresh-file-types' -PassThru
+    $null = $App.Handle
+    Assert-That ($App.WaitForExit(10000) -and $App.ExitCode -eq 0) '  while the app still runs'
+}
+
+# This account makes the folder first, so it owns it, and leaves a file under one of BareClip's names.
+New-Item -ItemType Directory $Chosen | Out-Null
+$Planted = Join-Path $Chosen 'avcodec-63.dll'
+Set-Content $Planted 'not BareClip''s'
+$Before = (Get-Acl $Chosen).Sddl
+try {
+    $ExitCode = Invoke-Msi (@('/i', "`"$Old`"", '/qn', '/l*v', "`"$Log`"") + $ToChosen)
+    Assert-That ($ExitCode -eq 1603) "a folder with another file in it was refused (exit $ExitCode)"
+    Assert-That ((Get-Content $Log -Encoding Unicode -Raw) -match 'needs a folder with nothing else in it') 'and it says why'
+    Assert-That ((Get-Content $Planted) -eq 'not BareClip''s') 'the file was left alone'
+    Assert-That ((Get-Acl $Chosen).Sddl -eq $Before) 'and so were the folder''s permissions'
+    Remove-Item $Planted
+
+    Assert-That (Test-Writable $Chosen) 'the empty folder starts out open'
+    $ExitCode = Invoke-Msi (@('/i', "`"$Old`"", '/qb', '/l*v', "`"$Log`"") + $ToChosen)
+    Assert-That ($ExitCode -eq 0) "the older version installed outside Program Files (exit $ExitCode)"
+    Assert-Locked $Chosen
+
+    $ExitCode = Invoke-Msi @('/fa', @(Get-Installed)[0].Code, '/qb', '/l*v', "`"$Log`"")
+    Assert-That ($ExitCode -eq 0) "it was repaired (exit $ExitCode)"
+    Assert-Locked $Chosen
+
+    $ExitCode = Invoke-Msi @('/i', "`"$New`"", '/qb', '/l*v', "`"$Log`"", 'MSIINSTALLPERUSER=""')
+    Assert-That ($ExitCode -eq 0) "the newer version installed over it (exit $ExitCode)"
+    $Installed = @(Get-Installed)
+    Assert-That ($Installed.Count -eq 1 -and $Installed[0].Version -like '0.1.1*') 'there is one copy, and it is the newer one'
+    Assert-Locked $Chosen
+}
+finally {
+    foreach ($Product in Get-Installed) {
+        $ExitCode = Invoke-Msi @('/x', $Product.Code, '/qb', '/l*v', "`"$Log`"")
+    }
+}
+Assert-That ($ExitCode -eq 0) "it uninstalled (exit $ExitCode)"
+Assert-That (-not (Test-Path $Chosen)) 'the locked folder is gone'
+Assert-That (Test-Path $Outside) 'the folder it was in was left alone'
+Assert-That (-not (Test-Path 'HKLM:\Software\BareClip')) 'the registry entries are gone'
+
+if ($Released) {
+    $Released = (Resolve-Path $Released).Path
+    & (Join-Path $PSScriptRoot 'build-msi.ps1') -Version '9.9.9' -OutDir $Work -SkipBuild
+    $Newest = Join-Path $Work (& (Join-Path $PSScriptRoot 'msi-name.ps1') '9.9.9').Name
+    $ExitCode = Invoke-Msi (@('/i', "`"$Released`"", '/qb', '/l*v', "`"$Log`"") + $ToChosen)
+    Assert-That ($ExitCode -eq 0) "the released version installed outside Program Files (exit $ExitCode)"
+    try {
+        Assert-That (Test-Writable $Chosen) 'its folder is open to every account'
+        $Planted = Join-Path $Chosen 'version.dll'
+        Set-Content $Planted 'planted'
+        # With no message to press OK on.
+        $ExitCode = Invoke-Msi @('/i', "`"$Newest`"", '/qb-', '/l*v', "`"$Log`"", 'MSIINSTALLPERUSER=""')
+        Assert-That ($ExitCode -eq 1603) "an update over a planted file was refused (exit $ExitCode)"
+        Assert-That ((Get-Content $Log -Encoding Unicode -Raw) -match 'needs a folder with nothing else in it') 'and it says why'
+        Assert-That (@(Get-Installed).Count -eq 1 -and (Test-Path (Join-Path $Chosen 'bareclip.exe'))) 'the released version is still installed'
+        Remove-Item $Planted
+
+        $ExitCode = Invoke-Msi @('/i', "`"$Newest`"", '/qb', '/l*v', "`"$Log`"", 'MSIINSTALLPERUSER=""')
+        Assert-That ($ExitCode -eq 0) "the update installed once it was gone (exit $ExitCode)"
+        Assert-That (@(Get-Installed).Count -eq 1) 'there is still only one copy'
+        Assert-Locked $Chosen
+    }
+    finally {
+        foreach ($Product in Get-Installed) {
+            $ExitCode = Invoke-Msi @('/x', $Product.Code, '/qb', '/l*v', "`"$Log`"")
+        }
+    }
+    Assert-That ($ExitCode -eq 0) "it uninstalled (exit $ExitCode)"
+    Assert-That (-not (Test-Path $Chosen)) 'the locked folder is gone'
+}
+else {
+    Write-Host 'skipped: no -Released installer was given, so updating an unlocked copy was not tried.'
+}
+Remove-Item -Recurse -Force $Outside
 Write-Host 'The install for everyone passed.'

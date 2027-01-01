@@ -2,9 +2,18 @@
 
 mod common;
 
-use std::path::Path;
+use std::{
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::AtomicBool,
+};
 
-use bareclip_media::{AudioChunk, AudioPreview, AudioStep, DecodeStep, PreviewFrame, VideoPreview};
+use bareclip_media::{
+    AudioChunk, AudioPreview, AudioStep, DecodeStep, MediaInfo, PreviewFrame, SoundFile,
+    VideoPreview, probe, read_cover, read_details, read_still, scan_frames,
+};
 use common::*;
 
 /// Reads a frame number back from a preview picture.
@@ -342,4 +351,116 @@ fn a_video_with_no_audio_reports_no_tracks() {
         AudioStep::End
     ));
     preview.seek(1.0).expect("seeking does nothing");
+}
+
+/// A copy of a file under a name holding half an emoji, which Windows allows and UTF-8 can't
+/// write.
+fn with_a_broken_name(source: &Path, name: &str) -> PathBuf {
+    let mut broken = OsString::from(format!("out-{name}-"));
+    broken.push(OsString::from_wide(&[0xD83D]));
+    broken.push(".");
+    broken.push(source.extension().expect("it has an extension"));
+    let path = output_dir().join(broken);
+    std::fs::copy(source, &path).expect("Windows allows the name");
+    assert!(path.to_str().is_none());
+    path
+}
+
+#[test]
+fn a_file_whose_name_isnt_unicode_plays_like_any_other() {
+    for (name, source) in [
+        ("broken-mp4", h264_mp4()),
+        ("broken-mkv", b_frames_two_tracks_mkv()),
+    ] {
+        let path = with_a_broken_name(&source, name);
+        let expected = MediaInfo {
+            path: path.clone(),
+            ..probe(&source).expect("the original opens")
+        };
+        assert_eq!(probe(&path).expect("it opens"), expected);
+
+        let frames = index_of(&path);
+        assert_eq!(frames.frames(), index_of(&source).frames());
+        let mut displayed: Vec<i64> = frames.frames().iter().map(|frame| frame.pts).collect();
+        displayed.sort_unstable();
+        let mut preview = open(&path);
+        for number in [0_usize, 299, 45, 150] {
+            let frame = frame_at(&mut preview, displayed[number]);
+            assert_eq!(number_of(&frame) as usize, number, "seeking to {number}");
+        }
+
+        let mut sound = AudioPreview::open(&path, 48_000).expect("its sound opens");
+        let first = loop {
+            match sound.next_step().expect("its sound decodes") {
+                AudioStep::Pending => {}
+                step => break step,
+            }
+        };
+        assert!(matches!(first, AudioStep::Chunk(_)));
+        assert_eq!(
+            read_details(&path).expect("its details can be read"),
+            read_details(&source).expect("the original's can too")
+        );
+        assert!(read_cover(&path).expect("it can be looked at").is_none());
+
+        drop((preview, sound));
+        std::fs::remove_file(&path).expect("nothing holds on to it");
+    }
+}
+
+/// FFmpeg isn't told such a file's name, so its ending can't help say what the file is.
+#[test]
+fn every_kind_of_file_is_known_without_its_name() {
+    let source = h264_mp4();
+    for (extension, options) in [
+        ("mp3", "-vn -c:a libmp3lame"),
+        ("wav", "-vn"),
+        ("flac", "-vn"),
+        ("aac", "-vn -c:a aac"),
+        ("ogg", "-vn -c:a libvorbis"),
+        ("opus", "-vn -c:a libopus"),
+        ("wma", "-vn"),
+        ("aiff", "-vn"),
+        ("ts", "-c copy"),
+        ("m2ts", "-c copy"),
+        ("avi", "-c copy"),
+        ("flv", "-c copy"),
+        ("mov", "-c copy"),
+        ("wmv", "-c:v wmv2 -c:a wmav2"),
+        ("webm", "-vn -c:a libopus"),
+    ] {
+        let named = output_path("named", extension);
+        let made = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&source)
+            .args(["-t", "2"])
+            .args(options.split(' '))
+            .arg(&named)
+            .status()
+            .expect("ffmpeg is on PATH");
+        assert!(made.success(), "{extension}");
+        let path = with_a_broken_name(&named, "kind");
+        let expected = MediaInfo {
+            path: path.clone(),
+            ..probe(&named).expect("the original opens")
+        };
+        assert_eq!(probe(&path).expect("it opens"), expected, "{extension}");
+        std::fs::remove_file(&path).expect("nothing holds on to it");
+    }
+}
+
+#[test]
+fn a_name_that_isnt_unicode_is_never_a_crash() {
+    let damaged = output_path("damaged-source", "mp4");
+    std::fs::write(&damaged, b"not a video").expect("it can be written");
+    let path = with_a_broken_name(&damaged, "damaged");
+    assert!(probe(&path).is_err());
+    assert!(read_still(&path).is_err());
+    assert!(scan_frames(&path, &AtomicBool::new(false), |_| {}).is_err());
+    assert!(VideoPreview::open(&path, 320, 180).is_err());
+
+    // Nothing can be written under one, and what is there already stays.
+    assert!(SoundFile::create(&path, &[]).is_err());
+    assert_eq!(std::fs::read(&path).expect("it is there"), b"not a video");
+    std::fs::remove_file(&path).expect("nothing holds on to it");
 }

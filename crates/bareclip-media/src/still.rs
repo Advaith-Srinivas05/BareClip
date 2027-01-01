@@ -48,7 +48,7 @@ fn premultiply(rgba: &mut [u8]) {
 /// Decodes the first picture in a file.
 fn first_picture(path: &Path) -> Result<frame::Video, MediaError> {
     crate::init()?;
-    let input = ffmpeg::format::input(path)?;
+    let input = crate::open::input(path)?;
     let stream = input
         .streams()
         .best(Type::Video)
@@ -100,7 +100,7 @@ pub fn read_still(path: &Path) -> Result<StillPicture, MediaError> {
 /// Reads a sound file's cover art, such as an MP3's album picture, or `None` if it has none.
 pub fn read_cover(path: &Path) -> Result<Option<StillPicture>, MediaError> {
     crate::init()?;
-    let input = ffmpeg::format::input(path)?;
+    let input = crate::open::input(path)?;
     let cover = input.streams().find(|stream| {
         stream.parameters().medium() == Type::Video
             && stream

@@ -32,7 +32,7 @@ impl SoundFile {
 
     fn open(path: &Path, labels: &[SoundLabel], growing: bool) -> Result<Self, MediaError> {
         crate::init()?;
-        let mut output = format::output(path)?;
+        let mut output = crate::open::output(path)?;
         let tracks = labels
             .iter()
             .enumerate()
@@ -161,9 +161,9 @@ pub fn join_picture_and_sound(
 }
 
 fn write_joined(picture: &Path, sound: &Path, path: &Path) -> Result<(), MediaError> {
-    let picture_input = format::input(picture)?;
-    let sound_input = format::input(sound)?;
-    let mut output = format::output(path)?;
+    let picture_input = crate::open::input(picture)?;
+    let sound_input = crate::open::input(sound)?;
+    let mut output = crate::open::output(path)?;
     let same_container = picture.extension() == path.extension();
     let picture_streams = add_streams(&picture_input, &mut output, Type::Video, !same_container)?;
     let sound_streams = add_streams(&sound_input, &mut output, Type::Audio, true)?;

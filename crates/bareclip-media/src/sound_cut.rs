@@ -112,7 +112,7 @@ fn cut(
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
 ) -> Result<SoundCut, MediaError> {
-    let mut input = format::input(input_path)?;
+    let mut input = crate::open::input(input_path)?;
     let sounds: Vec<(usize, codec::Id)> = input
         .streams()
         .filter(|stream| stream.parameters().medium() == Type::Audio)
@@ -121,7 +121,7 @@ fn cut(
     let &(index, codec_id) = sounds.first().ok_or(MediaError::NoVideoStream)?;
     let one_track = sounds.len() == 1;
     let muxer = muxer_for(output_path).ok_or(ffmpeg::Error::MuxerNotFound)?;
-    let mut output = format::output_as(output_path, muxer)?;
+    let mut output = crate::open::output_as(output_path, muxer)?;
     if one_track && codec_id == codec::Id::FLAC {
         decode_and_write_flac(&mut input, index, &mut output, range, cancel, progress)?;
         return Ok(SoundCut::Exact);

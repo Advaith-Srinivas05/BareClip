@@ -914,8 +914,8 @@ fn clear_codec_tag(stream: &mut format::stream::StreamMut) {
 /// checked to match it.
 fn open_output(job: &ExportJob) -> Result<(format::context::Output, usize), MediaError> {
     let first = &job.groups[0];
-    let input = format::input(&first.input)?;
-    let mut output = format::output(job.temporary)?;
+    let input = crate::open::input(&first.input)?;
+    let mut output = crate::open::output(job.temporary)?;
     let same_container = first.input.extension() == job.request.output.extension();
     let rewrites_video = job.groups.len() > 1
         || job
@@ -1040,7 +1040,7 @@ fn write_group(
 ) -> Result<(), MediaError> {
     let source_video = &group.video;
     let frames = &group.frames;
-    let mut input = format::input(&group.input)?;
+    let mut input = crate::open::input(&group.input)?;
     let packaging = packaging_for(
         source_video.parameters.id(),
         &extradata_of(&source_video.parameters),
@@ -1305,7 +1305,7 @@ pub fn plan_export(
 }
 
 fn load_source_video(path: &Path) -> Result<SourceVideo, MediaError> {
-    let input = format::input(path)?;
+    let input = crate::open::input(path)?;
     let stream = input
         .streams()
         .best(Type::Video)

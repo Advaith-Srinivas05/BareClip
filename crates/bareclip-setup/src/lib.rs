@@ -1,9 +1,23 @@
-//! The installer's Browse button. Windows Installer's own Browse window only shows the folder
+//! What the installer needs beyond Windows Installer's own steps: its Browse button, and a check
+//! of the chosen folder.
+//!
+//! The Browse button: Windows Installer's own Browse window only shows the folder
 //! clicked on, so this opens Windows' Browse For Folder window instead, whose box on top shows
 //! the whole path BareClip will go in, with `BareClip` on the end, as each folder is clicked.
 //!
 //! The installer calls [`BrowseForFolder`], which reads `INSTALLFOLDER` to start from and, on
 //! OK, puts the chosen path in `BROWSED_FOLDER` for the page to take.
+//!
+//! The check: an install for everyone outside Program Files locks its folder, so only
+//! administrators can change it. The installer calls [`CheckFolder`] first, which puts the path
+//! of anything in there that isn't BareClip's in `OTHER_FILE`. Locking the folder would take
+//! those files away from whoever they belong to, or keep a file somebody planted for BareClip
+//! to load.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// The folder BareClip installs into, inside whichever folder is chosen.
 pub const APP_FOLDER: &str = "BareClip";
@@ -61,9 +75,92 @@ pub fn property_value(path: &str) -> String {
     format!("{}\\", install_path(path))
 }
 
+/// The folder inside BareClip's own that holds the licences.
+const LICENSES: &str = "licenses";
+
+/// Every file that any version has installed, which an update finds in the folder and replaces.
+/// A name stays here after the installer stops shipping it.
+const OWN_FILES: [&str; 15] = [
+    "bareclip.exe",
+    "avcodec-63.dll",
+    "avformat-63.dll",
+    "avutil-61.dll",
+    "swresample-7.dll",
+    "swscale-10.dll",
+    r"licenses\BareClip-MIT.txt",
+    r"licenses\THIRD-PARTY-NOTICES.txt",
+    r"licenses\RUST-LIBRARIES.txt",
+    r"licenses\FFMPEG-LIBRARIES.txt",
+    r"licenses\FFmpeg-LGPL-3.0.txt",
+    r"licenses\GPL-3.0.txt",
+    r"licenses\HankenGrotesk-OFL.txt",
+    r"licenses\TitleFonts-OFL.txt",
+    r"licenses\Lucide-ISC.txt",
+];
+
+/// Files Windows itself leaves in a folder that has been looked at in Explorer, which hides them.
+const WINDOWS_FILES: [&str; 2] = ["desktop.ini", "Thumbs.db"];
+
+/// Whether `folder` is where the copy for everyone already is, from what that copy saved. The
+/// first version only saved the parent folder.
+pub fn is_updating(folder: &str, saved_folder: &str, saved_parent: &str) -> bool {
+    let saved = if saved_folder.is_empty() {
+        format!("{}\\{APP_FOLDER}", saved_parent.trim_end_matches('\\'))
+    } else {
+        saved_folder.to_owned()
+    };
+    let plain = |path: &str| path.trim_end_matches('\\').to_lowercase();
+    plain(folder) == plain(&saved)
+}
+
+/// The first thing in `folder` that isn't BareClip's, if there is one. BareClip's own files only
+/// count as its own when `updating`, because otherwise nobody knows who put them there. A folder
+/// that is a link counts too, as whoever made the link can point it somewhere else later, and so
+/// does one that can't be read.
+pub fn other_file(folder: &Path, updating: bool) -> Option<PathBuf> {
+    // Without a trailing backslash, which would look through a link rather than at it.
+    let folder: PathBuf = folder.components().collect();
+    match fs::symlink_metadata(&folder) {
+        Ok(found) if found.is_dir() => other_file_inside(&folder, "", updating),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        _ => Some(folder),
+    }
+}
+
+/// `inside` is where `folder` is within BareClip's own, as [`OWN_FILES`] has it.
+fn other_file_inside(folder: &Path, inside: &str, updating: bool) -> Option<PathBuf> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Some(folder.to_owned());
+    };
+    for entry in entries {
+        let Ok((kind, entry)) = entry.and_then(|entry| Ok((entry.file_type()?, entry))) else {
+            return Some(folder.to_owned());
+        };
+        let name = format!("{inside}{}", entry.file_name().to_string_lossy());
+        let is = |own: &str| updating && own.eq_ignore_ascii_case(&name);
+        let windows_own = WINDOWS_FILES
+            .iter()
+            .any(|own| updating && entry.file_name().eq_ignore_ascii_case(own));
+        if kind.is_file() && (windows_own || OWN_FILES.iter().any(|own| is(own))) {
+            continue;
+        }
+        if !(kind.is_dir() && is(LICENSES)) {
+            return Some(entry.path());
+        }
+        let other = other_file_inside(&entry.path(), &format!("{LICENSES}\\"), updating);
+        if other.is_some() {
+            return other;
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 mod browse {
-    use super::{install_path, property_value, starting_folder, typed_path};
+    use super::{
+        install_path, is_updating, other_file, property_value, starting_folder, typed_path,
+    };
+    use std::path::Path;
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::MapWindowPoints,
@@ -304,6 +401,12 @@ mod browse {
         }
     }
 
+    fn set_property(install: MSIHANDLE, name: &str, value: &str) {
+        let (name, value) = (wide(name), wide(value));
+        // SAFETY: both strings are nul-terminated and live through the call.
+        unsafe { MsiSetPropertyW(install, name.as_ptr(), value.as_ptr()) };
+    }
+
     /// The installer's Browse button. Returns success whether or not a folder was chosen, so
     /// cancelling just leaves the page as it was.
     ///
@@ -313,9 +416,26 @@ mod browse {
     pub unsafe extern "system" fn BrowseForFolder(install: MSIHANDLE) -> u32 {
         let current = property(install, "INSTALLFOLDER");
         let value = browse(&current).map_or_else(String::new, |path| property_value(&path));
-        let (name, value) = (wide("BROWSED_FOLDER"), wide(&value));
-        // SAFETY: both strings are nul-terminated and live through the call.
-        unsafe { MsiSetPropertyW(install, name.as_ptr(), value.as_ptr()) };
+        set_property(install, "BROWSED_FOLDER", &value);
+        ERROR_SUCCESS
+    }
+
+    /// Looks in the chosen folder before an install for everyone, and leaves `OTHER_FILE` empty
+    /// if there is nothing in it but BareClip.
+    ///
+    /// # Safety
+    /// Only Windows Installer calls this, with the handle of the install in progress.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn CheckFolder(install: MSIHANDLE) -> u32 {
+        let folder = property(install, "INSTALLFOLDER");
+        let updating = is_updating(
+            &folder,
+            &property(install, "SAVED_FOLDER_EVERYONE"),
+            &property(install, "SAVED_PARENT_EVERYONE"),
+        );
+        let other = other_file(Path::new(&folder), updating)
+            .map_or_else(String::new, |path| path.display().to_string());
+        set_property(install, "OTHER_FILE", &other);
         ERROR_SUCCESS
     }
 }
@@ -385,5 +505,170 @@ mod tests {
             !installer.contains("BrowseDlg"),
             "Windows Installer's own Browse window is no longer used"
         );
+    }
+
+    /// The installer's own text between two marks, without its line breaks and indents.
+    fn installer_part(from: &str, to: &str) -> String {
+        let installer = include_str!("../../../installer/bareclip.wxs");
+        let start = installer
+            .find(from)
+            .unwrap_or_else(|| panic!("the installer has {from}"));
+        let end = start + installer[start..].find(to).unwrap();
+        installer[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn an_install_for_everyone_lets_only_administrators_change_its_folder() {
+        let application = installer_part(r#"<Component Id="Application""#, "</Component>");
+        let lock = application
+            .find("<CreateFolder>")
+            .map(|start| &application[start..application.find("</CreateFolder>").unwrap()])
+            .expect("the installer sets the folder's permissions");
+        // P leaves out what the parent folder allows. SYSTEM and administrators have full
+        // control, and everyone else, the folder's owner included, can read and run.
+        assert!(lock.contains(
+            r#"Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;OW)""#
+        ));
+        assert!(
+            lock.contains("ALLUSERS = 1 AND $(var.OutsideProgramFiles)"),
+            "a copy for one person stays theirs to change"
+        );
+    }
+
+    #[test]
+    fn an_install_for_everyone_checks_the_folder_before_it_removes_or_locks_anything() {
+        let steps = installer_part("<InstallExecuteSequence>", "</InstallExecuteSequence>");
+        assert!(steps.contains(r#"<Custom Action="CheckFolder" After="CostFinalize">"#));
+        assert!(steps.contains(r#"<Custom Action="FolderHasOtherFiles" After="CheckFolder">"#));
+        let next = installer_part(r#"<Dialog Id="OptionsDlg""#, "</Dialog>");
+        assert!(next.contains(r#"Event="DoAction" Value="CheckFolder""#));
+        assert!(next.contains(r#"Event="SpawnDialog" Value="OtherFilesDlg""#));
+    }
+
+    /// A folder in the temporary one that goes when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+
+        fn put(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x").unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_new_or_empty_folder_is_free_for_everyone() {
+        let scratch = Scratch::new("bareclip-free");
+        assert_eq!(other_file(&scratch.0.join(r"not\made\yet"), false), None);
+        assert_eq!(other_file(&scratch.0, false), None);
+        assert_eq!(other_file(&scratch.0, true), None);
+    }
+
+    #[test]
+    fn a_folder_with_anything_in_it_is_refused_for_a_first_install() {
+        let scratch = Scratch::new("bareclip-taken");
+        let planted = scratch.put("avcodec-63.dll");
+        assert_eq!(
+            other_file(&scratch.0, false),
+            Some(planted.clone()),
+            "even under one of BareClip's names, which Windows might keep"
+        );
+        fs::remove_file(planted).unwrap();
+        fs::create_dir(scratch.0.join("projects")).unwrap();
+        assert_eq!(
+            other_file(&scratch.0, false),
+            Some(scratch.0.join("projects"))
+        );
+    }
+
+    #[test]
+    fn an_update_takes_its_own_files_and_nothing_else() {
+        let scratch = Scratch::new("bareclip-update");
+        for name in OWN_FILES {
+            scratch.put(name);
+        }
+        scratch.put("desktop.ini");
+        scratch.put(r"licenses\thumbs.db");
+        assert_eq!(other_file(&scratch.0, true), None, "or what Windows adds");
+        for name in [
+            "version.dll",
+            "clip.mp4",
+            r"licenses\notes.txt",
+            "GPL-3.0.txt",
+        ] {
+            let other = scratch.put(name);
+            assert_eq!(other_file(&scratch.0, true), Some(other.clone()), "{name}");
+            fs::remove_file(other).unwrap();
+        }
+        assert_eq!(other_file(&scratch.0, true), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_is_a_link_is_refused() {
+        let scratch = Scratch::new("bareclip-link");
+        let real = scratch.0.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = scratch.0.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let with_backslash = PathBuf::from(format!("{}\\", link.display()));
+        assert_eq!(other_file(&with_backslash, false), Some(link.clone()));
+        fs::remove_dir(link).unwrap();
+    }
+
+    #[test]
+    fn an_update_is_an_install_where_the_copy_for_everyone_is() {
+        assert!(is_updating(r"D:\Apps\BareClip\", r"d:\apps\bareclip\", ""));
+        assert!(is_updating(r"D:\Apps\BareClip\", "", r"D:\Apps\"));
+        assert!(is_updating(r"D:\BareClip\", "", r"D:\"));
+        assert!(!is_updating(
+            r"E:\BareClip\",
+            r"D:\Apps\BareClip\",
+            r"D:\Apps\"
+        ));
+        assert!(!is_updating(r"D:\Apps\BareClip\", "", ""));
+    }
+
+    #[test]
+    fn every_file_the_installer_ships_is_known_as_its_own() {
+        for (component, inside) in [("Application", ""), ("Licenses", r"licenses\")] {
+            let files = installer_part(&format!(r#"<Component Id="{component}""#), "</Component>");
+            let mut count = 0;
+            for file in files.split("<File ").skip(1) {
+                let value = |name: &str| {
+                    let start = file.find(name)? + name.len();
+                    Some(&file[start..start + file[start..].find('"')?])
+                };
+                let name = value(r#" Name=""#)
+                    .or_else(|| value(r#"Source=""#)?.rsplit('\\').next())
+                    .unwrap()
+                    .replace("$(var.ExePath)", "bareclip.exe");
+                let name = format!("{inside}{name}");
+                assert!(OWN_FILES.contains(&name.as_str()), "{name}");
+                count += 1;
+            }
+            assert!(count > 5, "{component} has its files");
+        }
     }
 }

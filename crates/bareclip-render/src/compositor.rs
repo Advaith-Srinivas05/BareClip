@@ -252,12 +252,19 @@ struct Gpu {
     problem: Arc<Mutex<Option<String>>>,
 }
 
-fn open_gpu() -> Result<Gpu, RenderError> {
+fn gpu_options() -> wgpu::InstanceDescriptor {
     // Only DirectX 12. Asking for every graphics system on the machine loads drivers for all of
     // them, including old OpenGL ones that have deadlocked here while loading.
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::DX12;
-    let instance = wgpu::Instance::new(descriptor);
+    // Windows' own shader compiler. The default first looks for one the app doesn't come with, in
+    // every folder Windows searches for DLLs.
+    descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    descriptor
+}
+
+fn open_gpu() -> Result<Gpu, RenderError> {
+    let instance = wgpu::Instance::new(gpu_options());
     // The chip picked in Settings if it's still here. Otherwise the fast graphics chip by name,
     // then whatever Windows offers in software, so a machine without a usable chip exports
     // slowly rather than not at all.
@@ -1446,6 +1453,16 @@ mod tests {
     use crate::scene::{PictureLook, Rect, fit_inside};
     use bareclip_core::picture::ColorMatrix;
     use bareclip_core::picture::StillPicture;
+
+    /// The other compiler is a DLL the app doesn't come with, so Windows would look for it in
+    /// other folders.
+    #[test]
+    fn only_the_shader_compiler_windows_has_is_used() {
+        assert!(matches!(
+            gpu_options().backend_options.dx12.shader_compiler,
+            wgpu::Dx12Compiler::Fxc
+        ));
+    }
 
     /// Stored values for a flat colour, with the planes the size a picture needs.
     struct Flat {

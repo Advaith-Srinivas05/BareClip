@@ -146,7 +146,7 @@ pub struct VideoPreview {
 impl VideoPreview {
     pub fn open(path: &Path, max_width: u32, max_height: u32) -> Result<Self, MediaError> {
         crate::init()?;
-        let mut input = format::input(path)?;
+        let mut input = crate::open::input(path)?;
         let stream = input
             .streams()
             .best(Type::Video)
@@ -443,7 +443,7 @@ pub struct AudioPreview {
 impl AudioPreview {
     pub fn open(path: &Path, sample_rate: u32) -> Result<Self, MediaError> {
         crate::init()?;
-        let mut input = format::input(path)?;
+        let mut input = crate::open::input(path)?;
         let mut tracks = Vec::new();
         for stream in input.streams() {
             if stream.parameters().medium() != Type::Audio {
@@ -479,6 +479,22 @@ impl AudioPreview {
 
     pub fn track_count(&self) -> usize {
         self.tracks.len()
+    }
+
+    /// When the file says it ends, or `None` if it doesn't say. In seconds, because a damaged
+    /// file can say a time too far off for `Ticks`.
+    pub(crate) fn stated_end(&self) -> Option<f64> {
+        // SAFETY: the context is live, and these are plain fields.
+        let (start, duration) = unsafe {
+            let input = &*self.input.as_ptr();
+            (input.start_time, input.duration)
+        };
+        let start = if start == ffi::AV_NOPTS_VALUE {
+            0
+        } else {
+            start
+        };
+        (duration > 0).then(|| (start as f64 + duration as f64) / f64::from(ffi::AV_TIME_BASE))
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), MediaError> {
