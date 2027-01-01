@@ -8,6 +8,7 @@ use ffmpeg_next::{Packet, Rational, codec, encoder, ffi, format::Pixel, frame, s
 
 use crate::{
     error::MediaError,
+    export::claim_temporary,
     full::{DecodedPicture, PictureReader, coefficients_of, packed_rows},
 };
 
@@ -71,7 +72,8 @@ fn to_rgb(picture: &DecodedPicture) -> Result<FullPicture, MediaError> {
     Ok(FullPicture { width, height, rgb })
 }
 
-/// Writes a picture as a PNG, which keeps every pixel as it is.
+/// Writes a picture as a PNG, which keeps every pixel as it is. The file only appears once it is
+/// whole.
 pub fn write_png(path: &Path, picture: &FullPicture) -> Result<(), MediaError> {
     crate::init()?;
     let codec = encoder::find(codec::Id::PNG).ok_or(ffmpeg::Error::EncoderNotFound)?;
@@ -100,7 +102,12 @@ pub fn write_png(path: &Path, picture: &FullPicture) -> Result<(), MediaError> {
     let mut packet = Packet::empty();
     encoder.receive_packet(&mut packet)?;
     let data = packet.data().ok_or(MediaError::NoFrames)?;
-    std::fs::write(path, data)?;
+    let temporary = claim_temporary(path)?;
+    std::fs::write(&temporary, data)
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })?;
     Ok(())
 }
 
@@ -147,6 +154,36 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         output.stdout
+    }
+
+    #[test]
+    fn a_picture_is_written_under_another_name_and_then_put_in_its_place() {
+        let folder = std::env::temp_dir()
+            .join("bareclip-picture-tests")
+            .join(format!("whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let picture = FullPicture {
+            width: 2,
+            height: 2,
+            rgb: vec![200; 12],
+        };
+        let target = folder.join("frame.png");
+        std::fs::write(&target, b"before").unwrap();
+        // A second name for the same file, which shows whether that file itself is written to.
+        let same = folder.join("same.png");
+        std::fs::hard_link(&target, &same).unwrap();
+
+        write_png(&target, &picture).unwrap();
+        assert!(std::fs::read(&target).unwrap().starts_with(b"\x89PNG"));
+        assert_eq!(std::fs::read(&same).unwrap(), b"before");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+
+        // A name that can't be taken leaves nothing behind.
+        let taken = folder.join("taken.png");
+        std::fs::create_dir(&taken).unwrap();
+        assert!(write_png(&taken, &picture).is_err());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! swapping a rewritten copy in for the original.
 
 use std::{
-    ffi::OsStr,
-    os::windows::ffi::OsStrExt,
+    ffi::{OsStr, OsString},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -468,6 +468,23 @@ pub fn open_default_apps() {
         .spawn();
 }
 
+/// Opens File Explorer with a file selected.
+pub fn show_in_folder(path: &Path) {
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(select_in_explorer(path))
+        .spawn();
+}
+
+/// What File Explorer is told, to select a file. The path is in quotes, because Explorer takes a
+/// comma outside them as the end of it, and is never turned into text, which would lose a
+/// character Windows allows in a name but text doesn't.
+fn select_in_explorer(path: &Path) -> OsString {
+    let mut told = OsString::from("/select,\"");
+    told.push(path);
+    told.push("\"");
+    told
+}
+
 /// Where a rewritten copy of a file goes while it is made: beside it, so swapping it in is
 /// instant, with its own kind's extension so it is written the same way.
 pub fn copy_path_for(path: &Path) -> PathBuf {
@@ -484,7 +501,7 @@ fn unused_beside(path: &Path, what: &str) -> PathBuf {
 }
 
 fn beside(path: &Path, what: &str, count: u32) -> PathBuf {
-    let mut name = std::ffi::OsString::from("~");
+    let mut name = OsString::from("~");
     name.push(path.file_stem().unwrap_or_default());
     name.push(match count {
         1 => format!(".bareclip-{what}"),

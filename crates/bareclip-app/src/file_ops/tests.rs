@@ -501,3 +501,25 @@ fn windows_says_what_opens_a_type() {
         "{made_up:?}"
     );
 }
+
+#[test]
+fn explorer_is_given_a_files_whole_name_whatever_is_in_it() {
+    use std::os::windows::ffi::OsStringExt;
+
+    assert_eq!(
+        select_in_explorer(Path::new(r"D:\clips\a, b,c.mp4")),
+        r#"/select,"D:\clips\a, b,c.mp4""#,
+        "a comma outside quotes would end the name"
+    );
+
+    // Half an emoji, as a name cut at a fixed length can end in.
+    let mut broken: Vec<u16> = r"D:\clips\a".encode_utf16().collect();
+    broken.push(0xD83D);
+    let sent: Vec<u16> = select_in_explorer(Path::new(&OsString::from_wide(&broken)))
+        .encode_wide()
+        .collect();
+    let mut wanted: Vec<u16> = r#"/select,""#.encode_utf16().collect();
+    wanted.extend(&broken);
+    wanted.push(u16::from(b'"'));
+    assert_eq!(sent, wanted, "the broken character goes as it is");
+}

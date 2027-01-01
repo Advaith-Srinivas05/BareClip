@@ -78,7 +78,7 @@ enum Editing {
 
 #[derive(Default)]
 pub struct InfoPanel {
-    details: Option<Result<MediaDetails, String>>,
+    pub(super) details: Option<Result<MediaDetails, String>>,
     reading: Option<DetailsRead>,
     /// Which file the details are of.
     read_for: Option<PathBuf>,
@@ -189,9 +189,10 @@ impl Viewer {
         }
     }
 
-    /// Reads the open file's details and dates in the background, once for each file.
+    /// Reads the file's details and dates in the background, once for each file, even one that
+    /// can't be played.
     fn read_info(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.file.as_ref().map(|file| file.info.path.clone()) else {
+        let Some(path) = self.current_path().map(Path::to_owned) else {
             return;
         };
         let Some(info) = &mut self.info else {
@@ -374,7 +375,8 @@ impl Viewer {
     }
 
     /// Takes in a finished rewrite and opens the file again. This runs every frame, whether or
-    /// not the panel shows, so closing it or going full screen partway can't lose the file.
+    /// not the panel shows, so closing it, or going full screen or to mini view partway, can't
+    /// lose the file.
     pub(super) fn finish_rewrite(&mut self, ctx: &egui::Context) {
         let Some(info) = &mut self.info else {
             return;
@@ -390,6 +392,14 @@ impl Viewer {
         };
         info.read_for = None;
         let released = rewrite.released;
+        if self.current_path().is_some() {
+            // Another file was opened meanwhile, and stays.
+            if let Err(problem) = result {
+                let name = released.path.file_name().unwrap_or_default();
+                self.notice = Some(format!("{}: {problem}", name.to_string_lossy()));
+            }
+            return;
+        }
         self.reopen(ctx, &released.path, released.at, released.playing);
         // After opening, which clears the note a closed panel's problem goes in.
         if let Err(problem) = result {
@@ -404,7 +414,8 @@ impl Viewer {
 
     fn set_info_problem(&mut self, problem: String) {
         match &mut self.info {
-            Some(info) if !info.closing => info.problem = Some(problem),
+            // Mini view doesn't show the panel.
+            Some(info) if !info.closing && self.mini.is_none() => info.problem = Some(problem),
             _ => self.notice = Some(problem),
         }
     }
@@ -560,7 +571,7 @@ impl Viewer {
                 ctx.copy_text(path.display().to_string());
             }
             if pressed.open {
-                super::show_in_folder(&path);
+                file_ops::show_in_folder(&path);
             }
         }
     }
@@ -910,7 +921,8 @@ impl Viewer {
                 widget
             });
             if !row.after_box.is_empty() {
-                ui.colored_label(palette.text_muted, row.after_box);
+                let after = RichText::new(row.after_box).size(FACT_SIZE);
+                ui.colored_label(palette.text_muted, after);
             }
             if std::mem::take(&mut info.focus_pending) {
                 response.request_focus();

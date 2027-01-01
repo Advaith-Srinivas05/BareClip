@@ -989,7 +989,7 @@ impl Viewer {
                     self.open(&ctx, &path);
                     return;
                 }
-                NotePress::Action(_) => super::show_in_folder(&path),
+                NotePress::Action(_) => crate::file_ops::show_in_folder(&path),
                 NotePress::Close => {
                     if let Some(trimmer) = &mut self.trim {
                         trimmer.saved = None;

@@ -383,10 +383,23 @@ impl Viewer {
 
     /// Shows a file, starting it playing from the start.
     pub fn open(&mut self, ctx: &egui::Context, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        // A question about the file before would now name this one, and delete it.
+        self.confirm_delete = false;
+        let being_changed = self
+            .rewriting()
+            .is_some_and(|released| bareclip_media::same_file(&released.path, &path));
+        if being_changed && self.current_path().is_none() {
+            return;
+        }
         self.close_file();
         self.trim = None;
         self.zoom = Zoom::fit();
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        if being_changed {
+            // Open, it would be in the way of its changed copy, and it opens by itself once that
+            // is in place.
+            return;
+        }
         match probe(&path) {
             Ok(info) if !info.is_still() => {
                 let file = self.start_file(ctx, info);
@@ -576,9 +589,14 @@ impl Viewer {
         }
     }
 
-    /// The file let go of while its tags are changed, which still counts as the one showing.
-    fn let_go(&self) -> Option<&Released> {
+    /// The file whose tags are being changed, which was let go of for that.
+    fn rewriting(&self) -> Option<&Released> {
         self.info.as_ref().and_then(info::InfoPanel::let_go)
+    }
+
+    /// The same, while it still counts as the one showing, because no other was opened.
+    fn let_go(&self) -> Option<&Released> {
+        self.rewriting().filter(|_| self.current_path().is_none())
     }
 
     /// Where the playhead is in the file, which differs from the timeline's time at other speeds.
@@ -620,6 +638,8 @@ impl Viewer {
         if to_end {
             self.pause();
             self.seek(self.duration());
+            // It didn't play to the end, so Loop has nothing to go round from.
+            self.was_playing = false;
         } else {
             self.seek(Ticks(0));
         }
@@ -791,13 +811,15 @@ impl Viewer {
         self.take_arrivals(&ctx);
         self.handle_keys(&ctx);
         self.follow_pointer(&ctx);
-        self.update_picture(&ctx);
+        // Before the picture, which would take a seek line held at the end for playing to there.
         self.hold_playback_while_scrubbing();
+        self.update_picture(&ctx);
 
         self.take_saved_picture(&ctx);
         self.take_folder();
         self.poll_trimmer();
         self.keep_within_trim();
+        self.finish_rewrite(&ctx);
 
         let whole = ui.max_rect();
         if self.mini.is_some() {
@@ -809,7 +831,6 @@ impl Viewer {
             return;
         }
         self.flyout.tick(&ctx);
-        self.finish_rewrite(&ctx);
         let trimming = self.trim.is_some();
         // In full screen the bars only come over the picture while the mouse is over their
         // strip. In a window, and while trimming, they stay, with the picture between them.
@@ -1151,6 +1172,15 @@ impl Viewer {
         }
     }
 
+    /// Where playing starts again after the end of the file, if it goes round: the start, or
+    /// while trimming the start handle, by the trimmer's own Loop.
+    fn loops_from(&self) -> Option<Ticks> {
+        match &self.trim {
+            Some(trimmer) => trimmer.looping.then_some(trimmer.start),
+            None => self.looping.then_some(Ticks(0)),
+        }
+    }
+
     /// Gets the picture for this moment, and starts again at the end when looping.
     fn update_picture(&mut self, ctx: &egui::Context) {
         let frame = {
@@ -1181,8 +1211,8 @@ impl Viewer {
         let playing = self.preview.is_playing();
         let ended = self.was_playing && !playing && self.position() >= self.duration();
         self.was_playing = playing;
-        if ended && self.looping {
-            self.seek(Ticks(0));
+        if ended && let Some(start) = self.loops_from() {
+            self.seek(start);
             self.play();
             self.was_playing = true;
         }
@@ -1196,6 +1226,8 @@ impl Viewer {
         if self.seek_bar_held && self.is_playing() {
             self.pause();
             self.resume_after_scrub = true;
+            // Held at the end it didn't play to there, so Loop has nothing to go round from.
+            self.was_playing = false;
         } else if !self.seek_bar_held
             && std::mem::take(&mut self.resume_after_scrub)
             && self.position() < self.duration()
@@ -1240,6 +1272,8 @@ impl Viewer {
         }
         if self.file.is_some() {
             if consume(Modifiers::NONE, Key::Delete) {
+                // Mini view has no room for the question, which would wait there unseen.
+                self.leave_mini_view(ctx);
                 self.ask_to_delete();
             }
             if consume(Modifiers::NONE, Key::Space) || consume(Modifiers::NONE, Key::K) {
@@ -1494,7 +1528,7 @@ impl Viewer {
         let target = text::picture_file_name(&video, time);
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
-        thread::spawn(move || {
+        let thread = thread::spawn(move || {
             let saved = bareclip_media::picture_at(&video, time)
                 .and_then(|picture| bareclip_media::write_png(&target, &picture))
                 .map(|()| target)
@@ -1503,6 +1537,11 @@ impl Viewer {
             repaint.request_repaint();
         });
         self.saving_picture = Some(receiver);
+        // One picture is quick, so closing waits for it rather than cancelling it.
+        self.keep_writer(Writer {
+            cancel: Arc::default(),
+            thread,
+        });
     }
 
     fn take_saved_picture(&mut self, ctx: &egui::Context) {
@@ -1549,7 +1588,7 @@ impl Viewer {
             .actions(&["Show in folder"])
             .show(ui, palette, area, top)
         {
-            NotePress::Action(_) => show_in_folder(&path),
+            NotePress::Action(_) => crate::file_ops::show_in_folder(&path),
             NotePress::Close => self.saved_picture = None,
             NotePress::Nothing => {}
         }
@@ -1655,14 +1694,6 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
             _ => 0.0,
         })
         .sum()
-}
-
-/// Opens File Explorer with a file selected.
-fn show_in_folder(path: &Path) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{}\"", path.display()))
-        .spawn();
 }
 
 /// Names a file to write how long the first picture took into, for timing a real launch. The

@@ -6288,7 +6288,7 @@ impl Editor {
                         }
                         let show = dialog_button(palette, "Show in folder").icon(icons::FOLDER_OPEN);
                         if ui.add(show).clicked() {
-                            show_in_folder(output);
+                            crate::file_ops::show_in_folder(output);
                         }
                     });
                 }
@@ -7210,13 +7210,6 @@ fn drop_overlay(ctx: &egui::Context, palette: &Palette) {
         FontId::new(24.0, FontFamily::Proportional),
         Color32::from_rgb(0xF1, 0xEE, 0xE9),
     );
-}
-
-fn show_in_folder(path: &Path) {
-    let _ = std::process::Command::new("explorer")
-        .arg("/select,")
-        .arg(path)
-        .spawn();
 }
 
 #[cfg(test)]

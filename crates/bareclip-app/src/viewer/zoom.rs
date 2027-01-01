@@ -102,9 +102,9 @@ impl Zoom {
         )
     }
 
-    /// Sets a scale and works out the middle so the picture is where `picture` says, then
-    /// settles anything out of range.
-    fn settle(view: Rect, video: Vec2, scale: f32, picture_min: Pos2, ppp: f32) -> Self {
+    /// Sets a scale, held between the limits, and works out the middle so a point of the video
+    /// is `at` a point on screen, then settles anything out of range.
+    fn settle(view: Rect, video: Vec2, scale: f32, point: Vec2, at: Pos2, ppp: f32) -> Self {
         let fit = fit_scale(view.size(), video);
         let scale = scale.clamp(fit * LEAST_OF_FIT, Self::most(view, video, ppp));
         if (scale - fit).abs() <= fit * 0.0001 {
@@ -117,7 +117,7 @@ impl Zoom {
                 ..Self::fit()
             };
         }
-        let centre = ((view.center() - picture_min) / scale).to_pos2();
+        let centre = (point + (view.center() - at) / scale).to_pos2();
         let zoom = Self {
             scale: Some(scale),
             out: None,
@@ -143,9 +143,7 @@ impl Zoom {
             return Self::fit();
         }
         let under = (toward - picture.min) / scale;
-        let new_scale = scale * factor;
-        let new_min = toward - under * new_scale;
-        Self::settle(view, video, new_scale, new_min, ppp)
+        Self::settle(view, video, scale * factor, under, toward, ppp)
     }
 
     /// Zooms to a percentage of real pixels, around the middle of the view.
@@ -161,7 +159,8 @@ impl Zoom {
             return *self;
         }
         let picture = self.picture_rect(view, video);
-        Self::settle(view, video, self.scale(view, video), picture.min + by, ppp)
+        let scale = self.scale(view, video);
+        Self::settle(view, video, scale, Vec2::ZERO, picture.min + by, ppp)
     }
 
     /// The zoom after the view changes size: zoomed in, the same scale, still held in, or fit
@@ -174,8 +173,8 @@ impl Zoom {
         if scale <= fit_scale(view.size(), video) {
             return Self::fit();
         }
-        let picture_min = view.center() - self.centre.to_vec2() * scale;
-        Self::settle(view, video, scale, picture_min, ppp)
+        let centre = self.centre.to_vec2();
+        Self::settle(view, video, scale, centre, view.center(), ppp)
     }
 
     /// Whether the picture on screen is larger than `preview` pixels across, so the video
@@ -291,6 +290,52 @@ mod tests {
         assert!(back.is_fit());
         let exact = Zoom::fit().zoom_to_percent(view(), VIDEO, 200.0, 1.0);
         assert!((exact.percent(view(), VIDEO, 1.0) - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn at_either_limit_another_turn_of_the_wheel_leaves_the_picture_where_it_is() {
+        let toward = pos2(700.0, 200.0);
+        for (to_limit, factor, limit) in [
+            (MOST_ZOOM / 0.5, STEP, MOST_ZOOM),
+            (LEAST_OF_FIT, 1.0 / STEP, 0.5 * LEAST_OF_FIT),
+        ] {
+            let zoom = Zoom::fit().zoom_by(view(), VIDEO, to_limit, toward, 1.0);
+            assert_eq!(zoom.scale(view(), VIDEO), limit);
+            let before = zoom.picture_rect(view(), VIDEO);
+            let after = zoom
+                .zoom_by(view(), VIDEO, factor, toward, 1.0)
+                .picture_rect(view(), VIDEO);
+            assert!(
+                close(before.min, after.min) && close(before.max, after.max),
+                "at {limit}: {before:?} went to {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_step_that_reaches_the_closest_zoom_keeps_the_point_under_the_pointer() {
+        let toward = pos2(700.0, 200.0);
+        let near_it = Zoom::fit().zoom_by(view(), VIDEO, 14.0, toward, 1.0);
+        let under = |zoom: Zoom| {
+            (toward - zoom.picture_rect(view(), VIDEO).min) / zoom.scale(view(), VIDEO)
+        };
+        let at_it = near_it.zoom_by(view(), VIDEO, STEP, toward, 1.0);
+        assert_eq!(at_it.scale(view(), VIDEO), MOST_ZOOM);
+        let (before, after) = (under(near_it), under(at_it));
+        assert!((before - after).length() < 0.01, "{before:?} to {after:?}");
+    }
+
+    #[test]
+    fn a_screen_with_smaller_pixels_lowers_the_closest_zoom_around_the_same_middle() {
+        let zoom = Zoom::fit().zoom_by(view(), VIDEO, 16.0, pos2(700.0, 200.0), 1.0);
+        let middle = |zoom: Zoom| {
+            let picture = zoom.picture_rect(view(), VIDEO);
+            (view().center() - picture.min) / zoom.scale(view(), VIDEO)
+        };
+        let moved = zoom.for_view(view(), VIDEO, 2.0);
+        assert_eq!(moved.percent(view(), VIDEO, 2.0), 800.0);
+        let (before, after) = (middle(zoom), middle(moved));
+        assert!((before - after).length() < 0.01, "{before:?} to {after:?}");
     }
 
     #[test]

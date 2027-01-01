@@ -1659,6 +1659,79 @@ fn mini_view_shrinks_the_window_above_the_others_and_leaving_puts_it_back() {
     assert!(!viewer.is_mini(), "Escape leaves too");
 }
 
+#[test]
+fn delete_in_mini_view_goes_back_to_the_full_window_and_asks() {
+    let ctx = context();
+    let mut viewer = opened(&ctx, video());
+    viewer.enter_mini_view(&ctx);
+    frame(&ctx, &mut viewer, vec![]);
+
+    frame(&ctx, &mut viewer, press(Key::Delete));
+    assert!(!viewer.is_mini(), "mini view has no room for the question");
+    click_named(&ctx, &mut viewer, "Cancel");
+    assert!(video().exists());
+    frame(&ctx, &mut viewer, press(Key::Space));
+    assert!(viewer.is_playing(), "the keys work again");
+}
+
+#[test]
+fn no_key_in_mini_view_leaves_the_others_dead() {
+    let ctx = context();
+    let mut viewer = opened(&ctx, video());
+    for key in Key::ALL {
+        for modifiers in [Modifiers::NONE, Modifiers::COMMAND | Modifiers::CTRL] {
+            if viewer.confirm_delete {
+                click_named(&ctx, &mut viewer, "Cancel");
+            }
+            viewer.enter_mini_view(&ctx);
+            let pressed = egui::Event::Key {
+                key: *key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            frame(&ctx, &mut viewer, vec![pressed]);
+            if viewer.is_mini() {
+                viewer.pause();
+                frame(&ctx, &mut viewer, press(Key::Space));
+                assert!(viewer.is_playing(), "{key:?} with {modifiers:?}");
+            }
+            viewer.pause();
+        }
+    }
+}
+
+#[test]
+fn a_tag_change_finishes_in_mini_view_and_says_there_if_it_failed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    let ctx = context();
+    for fails in [false, true] {
+        let folder = folder_of_videos(&format!("mini-tags-{fails}"), &["clip.mp4"]);
+        let path = folder.join("clip.mp4");
+        let mut viewer = opened(&ctx, &path);
+        viewer.toggle_info();
+        wait_for_details(&ctx, &mut viewer);
+        // Another program reading the file, which keeps it from being replaced.
+        let reader = fails.then(|| {
+            std::fs::File::options()
+                .read(true)
+                .share_mode(SHARE_READ)
+                .open(&path)
+                .unwrap()
+        });
+        change_artist(&ctx, &mut viewer);
+        viewer.enter_mini_view(&ctx);
+        wait_for(&ctx, &mut viewer, "the file to come back", |viewer| {
+            viewer.file.is_some() && !viewer.is_rewriting()
+        });
+        drop(reader);
+        assert!(viewer.is_mini());
+        assert_eq!(viewer.notice.is_some(), fails, "{:?}", viewer.notice);
+    }
+}
+
 /// A 30 second video, small and slow so it is quick to make, longer than any jump.
 fn long_video() -> &'static Path {
     static VIDEO: OnceLock<PathBuf> = OnceLock::new();
@@ -1778,6 +1851,60 @@ fn a_file_that_cant_be_played_still_moves_on() {
 }
 
 #[test]
+fn info_follows_on_to_a_file_that_cant_be_played() {
+    let ctx = context();
+    let folder = folder_of_videos("broken-info", &["a.mp4"]);
+    std::fs::write(folder.join("b.mp4"), b"broken").unwrap();
+    let mut viewer = opened(&ctx, &folder.join("a.mp4"));
+    viewer.toggle_info();
+    wait_for_details(&ctx, &mut viewer);
+
+    viewer.open(&ctx, &folder.join("b.mp4"));
+    assert!(viewer.failed.is_some());
+    frame(&ctx, &mut viewer, vec![]);
+    wait_for_details(&ctx, &mut viewer);
+
+    let info = viewer.info.as_ref().unwrap();
+    assert!(
+        matches!(info.details, Some(Err(_))),
+        "nothing of a.mp4 is left"
+    );
+}
+
+#[test]
+fn holding_the_seek_line_at_the_end_stays_there_with_loop_on() {
+    let ctx = context();
+    let mut viewer = opened(&ctx, video());
+    viewer.looping = true;
+    viewer.seek(seconds(1.0));
+    viewer.play();
+    frame(&ctx, &mut viewer, vec![]);
+    let line = named_rect(&ctx, &mut viewer, "Seek");
+    let start = line.center();
+    let end = egui::pos2(line.right() + 5.0, start.y);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    // Straight to the end in one move, as a quick flick of the mouse does.
+    frame(&ctx, &mut viewer, vec![egui::Event::PointerMoved(start)]);
+    frame(&ctx, &mut viewer, vec![button(start, true)]);
+    for _ in 0..5 {
+        frame(&ctx, &mut viewer, vec![egui::Event::PointerMoved(end)]);
+        assert!(
+            near(viewer.position(), viewer.duration(), 0.05),
+            "it went to {:?}",
+            viewer.position()
+        );
+    }
+    frame(&ctx, &mut viewer, vec![button(end, false)]);
+    frame(&ctx, &mut viewer, vec![]);
+    assert!(near(viewer.position(), viewer.duration(), 0.05));
+}
+
+#[test]
 fn every_file_starts_at_its_beginning() {
     screen_camera::SCREEN.set([1280, 720]);
     let ctx = context();
@@ -1822,6 +1949,16 @@ fn every_file_starts_at_its_beginning() {
     again.use_storage(&ctx, storage);
     again.open(&ctx, &folder.join("c.mp4"));
     assert!(at_the_start(&again), "at {:?}", again.position());
+}
+
+fn change_artist(ctx: &egui::Context, viewer: &mut Viewer) {
+    viewer.change_tags(
+        ctx,
+        bareclip_media::TagChanges {
+            artist: Some("Somebody".to_owned()),
+            creation_time: None,
+        },
+    );
 }
 
 /// Moves a file into a folder of the tests' own, in place of the Recycle Bin.
@@ -1926,6 +2063,115 @@ fn delete_asks_first_and_shows_the_previous_file_after_the_last_or_closes() {
         sent.contains(&egui::ViewportCommand::Close),
         "nothing is left, so the window closes"
     );
+}
+
+#[test]
+fn opening_another_file_drops_the_question_about_deleting_the_first() {
+    let ctx = context();
+    let folder = folder_of_videos("delete-other", &["a.mp4", "b.mp4"]);
+    let mut viewer = opened(&ctx, &folder.join("a.mp4"));
+    viewer.trash_file = test_trash;
+    viewer.ask_to_delete();
+    settle(&ctx, &mut viewer);
+    named_rect(&ctx, &mut viewer, "Move to Recycle Bin");
+
+    // As when it is double-clicked in File Explorer.
+    viewer.open(&ctx, &folder.join("b.mp4"));
+    settle(&ctx, &mut viewer);
+    let nodes = named(&ctx, &mut viewer);
+    assert!(
+        !nodes
+            .iter()
+            .any(|(label, ..)| label == "Move to Recycle Bin"),
+        "nothing asks about b, which nobody chose to delete"
+    );
+    frame(&ctx, &mut viewer, press(Key::Space));
+    assert!(!viewer.is_playing(), "and the keys work");
+    assert_eq!(names_in(&folder), ["a.mp4", "b.mp4"]);
+}
+
+#[test]
+fn a_tag_change_that_finishes_after_another_file_opened_leaves_that_one_showing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    let ctx = context();
+    for (fails, other) in [(false, "b.mp4"), (true, "b.mp4"), (false, "broken.mp4")] {
+        let folder = folder_of_videos(&format!("tags-other-{fails}-{other}"), &["a.mp4", "b.mp4"]);
+        std::fs::write(folder.join("broken.mp4"), b"this is not a video").unwrap();
+        let (first, second) = (folder.join("a.mp4"), folder.join(other));
+        let mut viewer = opened(&ctx, &first);
+        viewer.toggle_info();
+        wait_for_details(&ctx, &mut viewer);
+        let reader = fails.then(|| {
+            std::fs::File::options()
+                .read(true)
+                .share_mode(SHARE_READ)
+                .open(&first)
+                .unwrap()
+        });
+        let swapping = viewer.swapping.clone();
+        let held = swapping.lock().unwrap();
+        change_artist(&ctx, &mut viewer);
+
+        viewer.open(&ctx, &second);
+        frame(&ctx, &mut viewer, vec![]);
+        assert!(viewer.is_rewriting());
+        if other == "broken.mp4" {
+            assert_eq!(viewer.duration(), Ticks(0), "not the first file's length");
+        }
+        drop(held);
+        wait_for(&ctx, &mut viewer, "the change", |viewer| {
+            !viewer.is_rewriting()
+        });
+        drop(reader);
+        frame(&ctx, &mut viewer, vec![]);
+        assert_eq!(viewer.current_path(), Some(second.as_path()));
+        let artist = bareclip_media::read_details(&first).unwrap();
+        assert_eq!(artist.tag("artist").is_some(), !fails);
+        assert_eq!(
+            viewer
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.starts_with("a.mp4: ")),
+            fails,
+            "a failure says which file it is about: {:?}",
+            viewer.notice
+        );
+    }
+}
+
+#[test]
+fn coming_back_to_a_file_whose_tags_are_being_changed_waits_for_the_change() {
+    let ctx = context();
+    for by_way_of_another in [false, true] {
+        let folder = folder_of_videos(
+            &format!("tags-back-{by_way_of_another}"),
+            &["a.mp4", "b.mp4"],
+        );
+        let first = folder.join("a.mp4");
+        let mut viewer = opened(&ctx, &first);
+        viewer.toggle_info();
+        wait_for_details(&ctx, &mut viewer);
+        let swapping = viewer.swapping.clone();
+        let held = swapping.lock().unwrap();
+        change_artist(&ctx, &mut viewer);
+
+        if by_way_of_another {
+            viewer.open(&ctx, &folder.join("b.mp4"));
+        }
+        viewer.open(&ctx, &first);
+        for _ in 0..5 {
+            frame(&ctx, &mut viewer, vec![]);
+        }
+        drop(held);
+        wait_for(&ctx, &mut viewer, "the change", |viewer| {
+            !viewer.is_rewriting()
+        });
+        assert_eq!(viewer.current_path(), Some(first.as_path()));
+        assert_eq!(viewer.info.as_ref().unwrap().problem, None);
+        let details = bareclip_media::read_details(&first).unwrap();
+        assert_eq!(details.tag("artist"), Some("Somebody"));
+    }
 }
 
 #[test]
@@ -3066,6 +3312,15 @@ fn home_carries_on_from_the_start_and_end_pauses_on_the_last_frame() {
     frame(&ctx, &mut viewer, press(Key::End));
     assert!(!viewer.is_playing(), "the end is shown paused");
     assert!(near(viewer.position(), viewer.duration(), 0.001));
+
+    viewer.looping = true;
+    viewer.seek(seconds(2.0));
+    viewer.play();
+    frame(&ctx, &mut viewer, vec![]);
+    frame(&ctx, &mut viewer, press(Key::End));
+    frame(&ctx, &mut viewer, vec![]);
+    assert!(!viewer.is_playing(), "with Loop on too");
+    assert!(near(viewer.position(), viewer.duration(), 0.001));
 }
 
 #[test]
@@ -3707,6 +3962,10 @@ fn changeable_facts_are_one_line_like_the_others_and_turn_into_a_box_in_place() 
         extension.left() >= typing.right(),
         "the extension stays after the box"
     );
+    assert!(
+        extension.right() <= row.right() + 0.1,
+        "the line is no wider than before, or a long folder below it would wrap differently"
+    );
     assert_eq!(
         text_rect(&output, "Size").top(),
         size_name.top(),
@@ -3852,6 +4111,40 @@ fn loop_the_kept_part_goes_round_between_the_handles() {
     }
     assert!(went_round, "it went back to the start handle");
     assert!(viewer.is_playing(), "and carries on playing");
+}
+
+#[test]
+fn loop_the_kept_part_goes_round_when_it_reaches_the_end_of_the_file() {
+    let ctx = context();
+    let mut viewer = trimmer_on(&ctx, video());
+    viewer.set_trim_start(seconds(3.0));
+    assert_eq!(viewer.trim_range().unwrap().end, viewer.duration());
+    viewer.trim.as_mut().unwrap().looping = true;
+    viewer.seek(seconds(3.7));
+    viewer.toggle_playback();
+    wait_for(&ctx, &mut viewer, "it to go round", |viewer| {
+        viewer.position() < seconds(3.4)
+    });
+    assert!(viewer.position() >= seconds(3.0), "to the start handle");
+    assert!(viewer.is_playing(), "and carries on playing");
+}
+
+#[test]
+fn the_players_own_loop_doesnt_play_footage_outside_the_handles_while_trimming() {
+    let ctx = context();
+    let mut viewer = opened(&ctx, video());
+    click_named(&ctx, &mut viewer, "Loop");
+    assert!(viewer.is_looping());
+    viewer.open_trimmer();
+    viewer.set_trim_start(seconds(3.0));
+    viewer.seek(seconds(3.7));
+    viewer.toggle_playback();
+    wait_for(&ctx, &mut viewer, "the end", |viewer| !viewer.is_playing());
+    for _ in 0..5 {
+        frame(&ctx, &mut viewer, vec![]);
+    }
+    assert!(!viewer.is_playing(), "the trimmer's own Loop is off");
+    assert!(near(viewer.position(), viewer.duration(), 0.05));
 }
 
 #[test]
@@ -4375,6 +4668,19 @@ fn closing_partway_through_a_tag_change_leaves_only_the_original() {
         std::fs::read(&path).unwrap() == before,
         "the file is as it was"
     );
+}
+
+#[test]
+fn closing_straight_after_save_frame_still_saves_the_whole_picture() {
+    let ctx = context();
+    let folder = folder_of_videos("close-picture", &["clip.mp4"]);
+    let mut viewer = opened(&ctx, &folder.join("clip.mp4"));
+    viewer.seek(seconds(1.0));
+    viewer.save_picture(&ctx);
+    viewer.closing(None);
+    assert_eq!(names_in(&folder), ["clip 0-01.00.png", "clip.mp4"]);
+    let picture = bareclip_media::read_still(&folder.join("clip 0-01.00.png")).unwrap();
+    assert_eq!((picture.width, picture.height), (320, 180));
 }
 
 #[test]
