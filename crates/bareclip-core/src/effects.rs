@@ -678,6 +678,89 @@ mod tests {
         assert!(g > r && g > b, "{r} {g} {b}");
     }
 
+    /// What a filter makes of a colour, both from 0 to 255.
+    fn levels(filter: Filter, colour: [f32; 3]) -> [f32; 3] {
+        let out = filter.grade().apply(colour.map(|value| value / 255.0));
+        out.map(|value| value.clamp(0.0, 1.0) * 255.0)
+    }
+
+    #[test]
+    fn the_brightest_and_darkest_colours_come_out_as_recorded() {
+        let bright = [252.0, 223.0, 195.0];
+        let dark = [38.0, 21.0, 0.0];
+        let black = [3.0, 1.0, 0.0];
+        // The averages of the clip's brightest or darkest pixels without a filter, then what the
+        // sample recording has for them in one colour: 0 is red, 1 green and 2 blue.
+        for (filter, colour, channel, recorded) in [
+            (Filter::Autumn, bright, 0, 255.0),
+            (Filter::OldWestern, bright, 0, 253.0),
+            (Filter::Portrait, bright, 0, 240.0),
+            (Filter::Indoors, bright, 0, 254.0),
+            (Filter::PinkPurpleDuotone, bright, 0, 224.0),
+            (Filter::BluePinkDuotone, bright, 0, 199.0),
+            (Filter::GreenBlueDuotone, bright, 2, 156.0),
+            (Filter::Euphoric, dark, 2, 37.0),
+            (Filter::BoldAndBlue, black, 1, 18.0),
+            (Filter::OrangeOverlay, black, 1, 76.0),
+        ] {
+            let got = levels(filter, colour)[channel];
+            assert!(
+                (got - recorded).abs() < 8.0,
+                "{filter:?}: {got} instead of {recorded}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lighter_grey_loses_no_colour() {
+        for filter in FILTERS {
+            // In the sample recording these two really do lose red or blue as greys get lighter.
+            let allowed = match filter {
+                Filter::BluePinkDuotone | Filter::GreenBlueDuotone => 40.0,
+                _ => 20.0,
+            };
+            let mut most = [0.0_f32; 3];
+            for grey in 0..=255_u8 {
+                let out = levels(filter, [f32::from(grey); 3]);
+                for (most, value) in most.iter_mut().zip(out) {
+                    *most = most.max(value);
+                    assert!(
+                        *most - value < allowed,
+                        "{filter:?} turns grey {grey} into {out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn taking_a_colour_out_never_adds_it() {
+        let steps = [0.0, 51.0, 102.0, 153.0, 204.0, 255.0];
+        for filter in FILTERS {
+            // It adds red to dark colours, and less the redder they are, in the sample recording too.
+            if filter == Filter::DeepFried {
+                continue;
+            }
+            for red in steps {
+                for green in steps {
+                    for blue in steps {
+                        let colour = [red, green, blue];
+                        for channel in 0..3 {
+                            let mut without = colour;
+                            without[channel] = 0.0;
+                            let more = levels(filter, without)[channel];
+                            let less = levels(filter, colour)[channel];
+                            assert!(
+                                more - less < 25.0,
+                                "{filter:?} at {colour:?}: {more} without it, {less} with it"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_look_saved_before_intensity_or_effects_loads_at_the_usual_strength() {
         let look: ClipLook =

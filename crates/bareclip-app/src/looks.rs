@@ -1413,13 +1413,12 @@ impl Editor {
             .icon(icons::ROTATE_CCW)
             .width(ui.available_width());
         if ui.add(reset).clicked() {
+            // Only what this panel shows. The filter, effects and fades have panels of their own.
             self.change_look(id, |look| {
-                *look = ClipLook {
-                    filter: look.filter,
-                    fade_in: look.fade_in,
-                    fade_out: look.fade_out,
-                    ..ClipLook::default()
-                };
+                look.exposure = 0;
+                look.contrast = 0;
+                look.saturation = 0;
+                look.temperature = 0;
             });
             self.before_change();
             self.project.tracks.set_placement(

@@ -16934,6 +16934,62 @@ mod tests {
     }
 
     #[test]
+    fn reset_under_adjust_colours_puts_back_only_its_own_sliders_as_one_undo_step() {
+        let ctx = context();
+        let (mut editor, first, second) = with_two_touching_clips(&ctx);
+        let mut kept = bareclip_core::effects::ClipLook {
+            filter: Filter::Winter,
+            filter_intensity: 40,
+            fade_in: 1_000,
+            fade_out: 2_000,
+            ..Default::default()
+        };
+        kept.effects.set(EffectKind::Pulse, true);
+        kept.effects.set(EffectKind::CrashZoom, true);
+        kept.effects.set_value(EffectKind::CrashZoom, 0, 0);
+        let look = bareclip_core::effects::ClipLook {
+            exposure: 10,
+            contrast: -20,
+            saturation: 30,
+            temperature: -40,
+            ..kept
+        };
+        let placement = Placement {
+            opacity: WHOLE / 2,
+            ..small_in_a_corner()
+        };
+        for id in [first, second] {
+            editor.project.tracks.set_look(id, look);
+            editor.project.tracks.set_placement(id, placement);
+        }
+        editor.selected = Some(first);
+        editor.right_panel = Some(RightPanel::Tool(LookTab::Colours));
+        run_frame(&ctx, &mut editor, vec![]);
+        let before = editor.project.clone();
+        editor.history = History::default();
+
+        click_named(&ctx, &mut editor, "Reset");
+
+        let clip = editor.project.tracks.clip(first).expect("it is there");
+        assert_eq!(clip.look, kept);
+        assert_eq!(clip.placement, small_in_a_corner());
+        let other = editor.project.tracks.clip(second).expect("it is there");
+        assert_eq!((other.look, other.placement), (look, placement));
+
+        editor.undo();
+        assert!(editor.project == before, "one undo brings it all back");
+        assert!(!editor.history.can_undo());
+
+        editor.redo();
+        editor.history = History::default();
+        click_named(&ctx, &mut editor, "Reset");
+        assert!(
+            !editor.history.can_undo(),
+            "with nothing to put back there is nothing to undo"
+        );
+    }
+
+    #[test]
     fn a_title_has_its_own_tools_on_the_rail() {
         let ctx = context();
         let mut editor = Editor::new(&ctx, false);
